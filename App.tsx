@@ -999,58 +999,40 @@ function UpdatesTab() {
   );
 }
 
-// 今日の運勢: 日付+名前から決まる簡易な占い風演出(日をまたぐと変わる)
-const FORTUNE_RANKS = [
-  { rank: "大吉", emoji: "✨", color: "#f9d89c" },
-  { rank: "吉", emoji: "🍀", color: "#a8d5ba" },
-  { rank: "中吉", emoji: "🌤️", color: "#a8c8f0" },
-  { rank: "小吉", emoji: "🌸", color: "#f4a7b9" },
-  { rank: "末吉", emoji: "🌙", color: "#c3b1e1" },
-  { rank: "凶", emoji: "☔", color: "#ccc" },
+// ネタツイート集(ユーザー選定のリスト)
+const FAKE_NEWS = [
+  "なんと、ジジアとババイ",
+  "誘拐犯「娘を返して欲しければ2千万用意しろ」\n父親「2千万というのは、1万円札を2千枚ってことか?」\n誘拐犯「ああ」\n父親「1万円札というのは、あの長方形の紙のやつか?」\n誘拐犯「ああ」\n父親「長方形というのは、全ての辺の長さが等しい四角形のことか?」\n誘拐犯「それはひし形ですね」",
+  "ぐへへへへ\n口では嫌がってもルンバは掃除機じゃねえか",
+  "なんと「イヌ」ができるちんちん",
+  "デブのミニマリストいたら面白い",
+  "「子供は泣くのが仕事だからね」と言いながら爪を剥がし始めるおばさん",
+  "キモ文法細木数子\nあなたが落ちるのは地獄わよ",
+  "【追い詰められたひろゆきに突如射し込む光】\nでもそれって、さっきひろゆきさんが言ってたことと矛盾してませんか?\nひろゆき「くっ……」\nあとこのデータの出典の大学、こんな大学ないですよね?\nひろゆき「うぅ……」\nあと岐阜って車じゃ行けないと思うんですけど、\nひろゆき「はい?」",
+  "【衝撃のニュース】\n壇蜜が改名「ガッツ」へ",
+  "ハンターハンターはボマーを事故で亡くしたゲンスルーがクレヨンで描いた漫画",
+  "花はゆっくり爆発している",
+  "漫画の0巻を見せると逃げる魚",
+  "とんでもない大嘘つきのおばさん「アタシ豚肉を生きたまま食べたことあるわよ。しかも奈良時代。」",
+  "クォーツ勘吉",
+  "蕎麦は打っても打たれるな",
+  "メンバーシップやってる担任「メンシでもお伝えした通り」",
+  "形容詞を知らないaiko「少し背の高さ〜」",
+  "要領を得ないマツコ「明るい女と暗い女がいるとして、あんたは明るくない方ね」\nAdo「...?まあ...暗いですね...」\n要領を得ないマツコ「いい女っていうのがいて、明るくない方の女はそれに該当する可能性が高いわよ」",
+  "バレー部が半分使ってる国",
+  "トロッコ問題 神プレイ集",
+  "【お会計】\n\nすみません\nすみません あのー 伝票の手書きの、ここ\n“おとうし代?” 、ですか?\n\n今日僕らお通しもらってない、んですけど\nはい 普通に あのー 最初にビール頼んで\nええ、他のは頼んだものと数とちゃんと合ってるんですけど\nこの お通しのところだけ、ちょっと…\n\nはい? ん? 牛?\nあーーー そういえばいましたね牛\nお店の外に牛、いましたわ  びっくりした \nはい\n\nアコーディオンみたいな鳴き声? 何が?\n牛が?\nあの牛アコーディオンみたいに鳴くんですか?\nいや 聞いてないです  けど\n音牛? おとうし? って 音の牛でおとうしなんですか? 音牛の代金?\n\n聞いてないです\nアコーディオンの音聞いてないです\nえ うそ\nちゃんと聞いてたら2000円だったんですか?\nじゃあこの“おとうし代 400円”って“音牛を見たこと”への料金ってこと?\nえー 鳴かないでくれて良かった〜\n\nいや待って\nこれ、じゃあ今から追加で1600円払ったらアコーディオンみたいな牛の鳴き声聞けるってことですか?\nあ、追加で聞くのは2500円かかるんだ\n\nえーーーー それ料金体系ちょっとおかしくないですか? だって僕らこのままだったらただの牛を見ただけじゃないですか\n\nえー 何それ ちょっと損した感じする…\nいや損したのかな 分かんないな\n\n(ファァ〜ン ♪♪♪)\n\nわっ えっ 聞こえた\nあれが音牛の鳴き声ですか?\nえーー  ほんとにアコーディオンじゃん\nすご\nとか言って店員さんが外でアコーディオン弾いてるんじゃないんですよね?\nマジか えーーー\nこれはお金取るんですか?\n今のは不可抗力ですよね あー良かった\n得した〜\n得したのかな 分かんないな",
 ];
-const FORTUNE_MESSAGES = [
-  "後回しにしていたタスクを片付けると運気アップ",
-  "ふたりで一緒にやることに良いことが起きそう",
-  "買い物運が良い日。欲しかったものを見てみて",
-  "家事を丁寧にやると評価される日",
-  "無理せずゆっくり過ごすのが吉",
-  "ちょっとした一言が誰かを喜ばせる日",
-  "早めに動くとうまくいく日",
-  "小さな片付けが大きな運を呼ぶ",
-  "話し合いがうまくいくタイミング",
-  "普段やらない場所の掃除が吉",
-];
-const LUCKY_SPOTS = ["冷蔵庫", "玄関", "洗面所", "ベランダ", "クローゼット", "本棚", "キッチン", "ソファ", "洗濯機", "靴箱"];
-const LUCKY_PARTS = ["奥", "隅", "下", "右上", "扉の裏", "一番上", "内側", "足元", "裏側", "中央"];
-function seededHash(str) {
-  let h = 0;
-  for (let i = 0; i < str.length; i++) h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
-  return Math.abs(h);
-}
-function getTodaysFortune(name, categories) {
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const seed = seededHash(name + dateStr);
-  const rank = FORTUNE_RANKS[seed % FORTUNE_RANKS.length];
-  const message = FORTUNE_MESSAGES[Math.floor(seed / 7) % FORTUNE_MESSAGES.length];
-  const luckySpot = `${LUCKY_SPOTS[Math.floor(seed / 13) % LUCKY_SPOTS.length]}の${LUCKY_PARTS[Math.floor(seed / 17) % LUCKY_PARTS.length]}`;
-  return { ...rank, message, luckySpot };
-}
 
-function FortuneCard({ me, categories }) {
+function FakeNewsCard() {
   const [dismissed, setDismissed] = useState(false);
+  const [news] = useState(() => FAKE_NEWS[Math.floor(Math.random() * FAKE_NEWS.length)]);
   if (dismissed) return null;
-  const fortune = getTodaysFortune(me, categories);
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 10, background: `${fortune.color}33`, border: `1px solid ${fortune.color}88`, borderRadius: 14, padding: "10px 14px", marginTop: 14 }}>
-      <div style={{ fontSize: 22, flexShrink: 0 }}>{fortune.emoji}</div>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={{ fontSize: 12, color: "#888" }}>今日の{me}運: <span style={{ fontWeight: 700, color: "#333" }}>{fortune.rank}</span></div>
-        <div style={{ fontSize: 12, color: "#555", marginTop: 2 }}>
-          {fortune.message}
-          {fortune.luckySpot && <span style={{ color: "#aaa" }}>(ラッキースポット: {fortune.luckySpot})</span>}
-        </div>
-      </div>
-      <button onClick={() => setDismissed(true)} style={{ background: "none", border: "none", cursor: "pointer", color: "#bbb", fontSize: 16, padding: "0 2px", flexShrink: 0, alignSelf: "flex-start" }}>×</button>
+    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, background: "#fff8f0", border: "1px solid #f0e0c8", borderRadius: 14, padding: "10px 14px", marginTop: 14 }}>
+      <div style={{ fontSize: 18, flexShrink: 0 }}>📰</div>
+      <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: "#333", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{news}</div>
+      <button onClick={() => setDismissed(true)} style={{ background: "none", border: "none", cursor: "pointer", color: "#bbb", fontSize: 16, padding: "0 2px", flexShrink: 0 }}>×</button>
     </div>
   );
 }
@@ -1219,7 +1201,7 @@ export default function App() {
           </button>
         </div>
 
-        <FortuneCard me={me} categories={categories} />
+        <FakeNewsCard />
 
         {(() => {
           const TABS = [
