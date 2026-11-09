@@ -22,30 +22,10 @@ async function sbFetch(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-// エラーハンドリングの方針:
-// - ユーザーが能動的に行った「追加」操作の失敗は、その場で気づけるようnotifyErrorで通知する
-// - バックグラウンドの更新/削除同期の失敗はUIをブロックしたくないためlogErrorのみ(コンソールに残す)
-function logError(context, err) {
-  console.error(`[${context}]`, err);
-}
-function notifyError(context, err) {
-  logError(context, err);
-  alert(`${context}に失敗しました: ${err?.message || err}`);
-}
-
 const ASSIGNEES_ALL = ["はやて", "ひとみ", "ふたり"];
 const ASSIGNEES = ["はやて", "ひとみ"];
 const DEFAULT_CATS = ["家事", "買い物", "お出かけ"];
 const FOR_OPTIONS = ["はやて", "ひとみ", "ふたり"];
-
-// アプリのアップデート履歴。新しいものを配列の先頭に追加していく。
-const UPDATES = [
-  { date: "2026-08-03", items: [
-    "起動直後の表示速度を改善(前回データをキャッシュして即表示するように)",
-    "エラー発生時の挙動を整理(追加操作の失敗は通知、裏側の同期失敗はログのみ)",
-    "選択ボタンのデザインを共通化"
-  ]},
-];
 
 function formatDate(iso) {
   const d = new Date(iso);
@@ -58,13 +38,6 @@ function formatDateShort(iso) {
 }
 
 function fmt(n) { return "¥" + Math.round(n).toLocaleString(); }
-
-// 金額入力欄用: 数字以外を除去してカンマ区切りにする(例: "12000" -> "12,000")
-function formatAmountInput(raw) {
-  const digits = raw.replace(/[^0-9]/g, "");
-  if (!digits) return "";
-  return parseInt(digits, 10).toLocaleString();
-}
 
 function Linkify({ text }) {
   const parts = text.split(/(https?:\/\/[^\s]+)/g);
@@ -105,30 +78,6 @@ function Confetti({ active }) {
       ))}
       <style>{`@keyframes fall{0%{transform:translateY(0) rotate(0deg) scale(1);opacity:1}100%{transform:translateY(200px) rotate(720deg) scale(0.2);opacity:0}}`}</style>
     </div>
-  );
-}
-
-// 選択式の丸角ピルボタン共通コンポーネント。
-// 担当者選択・カテゴリ選択・タグ選択・月選択などで使われていた
-// ほぼ同一のstyleオブジェクトをここに集約。
-function Pill({ label, active, onClick, activeBg = "#111", activeColor = "#fff", size = "sm", dashed = false, style }) {
-  const sizeStyle = size === "md" ? { fontSize: 12, padding: "4px 12px" } : { fontSize: 11, padding: "3px 10px" };
-  return (
-    <button
-      onClick={onClick}
-      style={{
-        ...sizeStyle,
-        borderRadius: 10,
-        cursor: "pointer",
-        border: dashed ? "1px dashed #ccc" : `1px solid ${active ? "#333" : "#e0e0e0"}`,
-        background: dashed ? "transparent" : (active ? activeBg : "transparent"),
-        color: dashed ? "#aaa" : (active ? activeColor : "#888"),
-        fontFamily: "inherit",
-        ...style
-      }}
-    >
-      {label}
-    </button>
   );
 }
 
@@ -210,13 +159,13 @@ function TaskItem({ task, onUpdate, onDelete, categories, me }) {
         <div style={{ paddingBottom: 14, paddingLeft: 34 }}>
           <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
             {ASSIGNEES_ALL.map(a => (
-              <Pill key={a} label={a} active={task.assignee === a} onClick={() => setAssignee(a)} />
+              <button key={a} onClick={() => setAssignee(a)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${task.assignee === a ? "#333" : "#e0e0e0"}`, background: task.assignee === a ? "#111" : "transparent", color: task.assignee === a ? "#fff" : "#888", fontFamily: "inherit" }}>{a}</button>
             ))}
           </div>
           {categories.length > 0 && (
             <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap" }}>
               {categories.map(c => (
-                <Pill key={c} label={c} active={task.category === c} onClick={() => setCategory(c)} />
+                <button key={c} onClick={() => setCategory(c)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${task.category === c ? "#333" : "#e0e0e0"}`, background: task.category === c ? "#111" : "transparent", color: task.category === c ? "#fff" : "#888", fontFamily: "inherit" }}>{c}</button>
               ))}
             </div>
           )}
@@ -232,7 +181,7 @@ function TaskItem({ task, onUpdate, onDelete, categories, me }) {
           {(task.memos||[]).length === 0 && <div style={{ fontSize: 13, color: "#ccc", marginBottom: 8 }}>まだメモがありません</div>}
           <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
             {ASSIGNEES.map(a => (
-              <Pill key={a} label={a} active={memoAuthor === a} onClick={() => setMemoAuthor(a)} />
+              <button key={a} onClick={() => setMemoAuthor(a)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${memoAuthor === a ? "#333" : "#e0e0e0"}`, background: memoAuthor === a ? "#111" : "transparent", color: memoAuthor === a ? "#fff" : "#888", fontFamily: "inherit" }}>{a}</button>
             ))}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -260,18 +209,19 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
     try {
       await sbFetch("/tasks", { method: "POST", body: JSON.stringify({ title, done: false, flagged: false, memos: [], assignee: null, category: null, created_by: me, read_by: [me] }) });
       fetchAll();
-    } catch(e) { notifyError("タスク追加", e); }
+    } catch(e) { alert("タスク追加エラー: " + e.message); }
   };
   const updateTask = async u => {
     setTasks(t => t.map(x => x.id === u.id ? u : x));
     try {
-    } catch(e) { logError("タスク更新", e); }
+      await sbFetch(`/tasks?id=eq.${u.id}`, { method: "PATCH", body: JSON.stringify({ title: u.title, done: u.done, flagged: u.flagged, memos: u.memos, assignee: u.assignee, category: u.category, read_by: u.read_by }), prefer: "return=minimal" });
+    } catch {}
   };
   const deleteTask = async id => {
     const task = tasks.find(t => t.id === id);
     if (task) setTrash(tr => [{ ...task, deletedAt: new Date().toISOString() }, ...tr]);
     setTasks(t => t.filter(x => x.id !== id));
-    try { await sbFetch(`/tasks?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch(e) { logError("タスク削除", e); }
+    try { await sbFetch(`/tasks?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
   };
   const addCategory = () => {
     if (!newCat.trim() || categories.includes(newCat.trim())) return;
@@ -305,11 +255,11 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
         <button onClick={() => setShowFlagged(f => !f)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, padding: "4px 0", marginLeft: "auto", color: showFlagged ? "#e05" : "#ccc", fontFamily: "inherit" }}>🚩 重要</button>
       </div>
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16, alignItems: "center" }}>
-        <Pill label="すべて" active={catFilter === null} onClick={() => setCatFilter(null)} />
+        <button onClick={() => setCatFilter(null)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${catFilter === null ? "#333" : "#e0e0e0"}`, background: catFilter === null ? "#111" : "transparent", color: catFilter === null ? "#fff" : "#888", fontFamily: "inherit" }}>すべて</button>
         {categories.map(c => (
-          <Pill key={c} label={c} active={catFilter === c} onClick={() => setCatFilter(catFilter === c ? null : c)} />
+          <button key={c} onClick={() => setCatFilter(catFilter === c ? null : c)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${catFilter === c ? "#333" : "#e0e0e0"}`, background: catFilter === c ? "#111" : "transparent", color: catFilter === c ? "#fff" : "#888", fontFamily: "inherit" }}>{c}</button>
         ))}
-        <Pill label="＋編集" dashed onClick={() => setShowCatEditor(o => !o)} />
+        <button onClick={() => setShowCatEditor(o => !o)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: "1px dashed #ccc", background: "transparent", color: "#aaa", fontFamily: "inherit" }}>＋編集</button>
       </div>
       {showCatEditor && (
         <div style={{ background: "#fafafa", borderRadius: 12, padding: "14px 16px", marginBottom: 16, border: "1px solid #f0f0f0" }}>
@@ -347,35 +297,41 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
   const markRead = ids => setReadIds(prev => Array.from(new Set([...prev, ...ids])));
 
   useEffect(() => {
-    // タブを開いた瞬間ではなく、少し滞在してから既読にする(誤タップで既読になるのを防ぐ)
-    const timer = setTimeout(() => {
-      markRead(posts.map(p => p.id));
-      // Supabaseのread_byも更新
-      const unread = posts.filter(p => !(p.read_by||[]).includes(me));
-      unread.forEach(async p => {
-        const read_by = [...new Set([...(p.read_by||[]), me])];
-        try { await sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by }), prefer: "return=minimal" }); } catch(e) { logError("投稿既読更新", e); }
-      });
-      if (unread.length > 0) fetchAll();
-    }, 1500);
-    return () => clearTimeout(timer);
+    markRead(posts.map(p => p.id));
+    // Supabaseのread_byも更新
+    const unread = posts.filter(p => !(p.read_by||[]).includes(me));
+    unread.forEach(async p => {
+      const read_by = [...new Set([...(p.read_by||[]), me])];
+      try { await sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by }), prefer: "return=minimal" }); } catch {}
+    });
+    if (unread.length > 0) fetchAll();
   }, []);
 
+  const [image, setImage] = useState(null);
+
+  const handleImage = e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = ev => setImage(ev.target.result);
+    reader.readAsDataURL(file);
+  };
+
   const addPost = async () => {
-    if (!input.trim()) return;
+    if (!input.trim() && !image) return;
     const cnt = input.trim();
-    setInput("");
+    setInput(""); setImage(null);
     try {
-      await sbFetch("/posts", { method: "POST", body: JSON.stringify({ author, content: cnt, likes: {}, comments: [], created_by: author, read_by: [author] }) });
+      await sbFetch("/posts", { method: "POST", body: JSON.stringify({ author, content: cnt, image: image||null, likes: {}, comments: [], created_by: author, read_by: [author] }) });
       fetchAll();
-    } catch(e) { notifyError("投稿", e); }
+    } catch(e) { alert("投稿エラー: " + e.message); }
   };
 
   const deletePost = async id => {
     const post = posts.find(x => x.id === id);
     if (post) setPostsTrash(t => [{ ...post, deletedAt: new Date().toISOString() }, ...t]);
     setPosts(prev => prev.filter(x => x.id !== id));
-    try { await sbFetch(`/posts?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch(e) { logError("投稿削除", e); }
+    try { await sbFetch(`/posts?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
   };
 
   const toggleLike = async (postId, who) => {
@@ -383,7 +339,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
     if (!post) return;
     const likes = { ...post.likes, [who]: !post.likes?.[who] };
     setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, likes }));
-    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ likes }), prefer: "return=minimal" }); } catch(e) { logError("いいね更新", e); }
+    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ likes }), prefer: "return=minimal" }); } catch {}
   };
 
   const addComment = async (postId) => {
@@ -397,7 +353,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
     setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, comments }));
     setCommentInputs(c => ({ ...c, [postId]: "" }));
     markRead([`comment_${newComment.id}`]);
-    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ comments }), prefer: "return=minimal" }); } catch(e) { logError("コメント追加", e); }
+    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ comments }), prefer: "return=minimal" }); } catch {}
   };
 
   const handleOpenComments = (postId) => {
@@ -418,13 +374,24 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
       <div style={{ background: "#fafafa", borderRadius: 14, padding: "14px 16px", marginBottom: 20, border: "1px solid #f0f0f0" }}>
         <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
           {ASSIGNEES.map(a => (
-            <Pill key={a} label={a} size="md" active={author === a} onClick={() => setAuthor(a)} />
+            <button key={a} onClick={() => setAuthor(a)} style={{ fontSize: 12, padding: "4px 12px", borderRadius: 10, cursor: "pointer", border: `1px solid ${author === a ? "#333" : "#e0e0e0"}`, background: author === a ? "#111" : "transparent", color: author === a ? "#fff" : "#888", fontFamily: "inherit" }}>{a}</button>
           ))}
         </div>
         <textarea value={input} onChange={e => setInput(e.target.value)} placeholder="なにかつぶやく..." rows={3}
           style={{ width: "100%", border: "none", outline: "none", resize: "none", fontSize: 14, background: "transparent", color: "#111", fontFamily: "inherit", lineHeight: 1.6 }}
         />
-        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", marginTop: 8 }}>
+        {image && (
+          <div style={{ position: "relative", display: "inline-block", marginTop: 8 }}>
+            <img src={image} alt="" style={{ maxWidth: "100%", maxHeight: 200, borderRadius: 10, display: "block" }} />
+            <button onClick={() => setImage(null)} style={{ position: "absolute", top: 4, right: 4, background: "rgba(0,0,0,0.5)", border: "none", borderRadius: "50%", color: "#fff", width: 24, height: 24, cursor: "pointer", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>×</button>
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
+          <label style={{ cursor: "pointer", color: "#bbb", fontSize: 12, display: "flex", alignItems: "center", gap: 4, border: "1px solid #e0e0e0", borderRadius: 8, padding: "4px 10px" }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            写真
+            <input type="file" accept="image/*" onChange={handleImage} style={{ display: "none" }} />
+          </label>
           <button onClick={addPost} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 13, padding: "6px 16px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>投稿</button>
         </div>
       </div>
@@ -442,6 +409,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
             {p.content.split("\n").map((line, i) => (
               <span key={i}><Linkify text={line} />{i < p.content.split("\n").length - 1 && <br />}</span>
             ))}
+            {p.image && <img src={p.image} alt="" style={{ marginTop: 8, maxWidth: "100%", borderRadius: 10, display: "block" }} />}
           </div>
           <div style={{ display: "flex", gap: 16, paddingLeft: 38, marginBottom: 8, alignItems: "center" }}>
             {ASSIGNEES.map(who => (
@@ -466,7 +434,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
               ))}
               <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
                 {ASSIGNEES.map(a => (
-                  <Pill key={a} label={a} style={{ padding: "2px 8px" }} active={(commentAuthors[p.id]||me) === a} onClick={() => setCommentAuthors(ca => ({ ...ca, [p.id]: a }))} />
+                  <button key={a} onClick={() => setCommentAuthors(ca => ({ ...ca, [p.id]: a }))} style={{ fontSize: 11, padding: "2px 8px", borderRadius: 10, cursor: "pointer", border: `1px solid ${(commentAuthors[p.id]||me) === a ? "#333" : "#e0e0e0"}`, background: (commentAuthors[p.id]||me) === a ? "#111" : "transparent", color: (commentAuthors[p.id]||me) === a ? "#fff" : "#888", fontFamily: "inherit" }}>{a}</button>
                 ))}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
@@ -569,17 +537,20 @@ function TagSelector({ value, onChange, tags, tagColors, onAddTag }) {
     <div>
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
         {tags.map(tag => (
-          <Pill
-            key={tag}
-            label={tag}
-            active={value === tag}
-            activeBg={tagColors[tag]||"#eee"}
-            activeColor="#333"
-            onClick={() => onChange(tag)}
-            style={{ fontWeight: value === tag ? 600 : 400, border: `1px solid ${value === tag ? "#555" : "#e0e0e0"}` }}
-          />
+          <button key={tag} onClick={() => onChange(tag)} style={{
+            fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
+            border: `1px solid ${value === tag ? "#555" : "#e0e0e0"}`,
+            background: value === tag ? (tagColors[tag]||"#eee") : "transparent",
+            color: value === tag ? "#333" : "#888", fontFamily: "inherit",
+            fontWeight: value === tag ? 600 : 400
+          }}>{tag}</button>
         ))}
-        {onAddTag && <Pill label="＋タグ追加" dashed onClick={() => setAdding(a => !a)} />}
+        {onAddTag && (
+          <button onClick={() => setAdding(a => !a)} style={{
+            fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
+            border: "1px dashed #ccc", background: "transparent", color: "#aaa", fontFamily: "inherit"
+          }}>＋タグ追加</button>
+        )}
       </div>
       {adding && (
         <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
@@ -640,21 +611,37 @@ function MoneyItem({ item, onDelete, onTagChange, onMonthChange, months, onForWh
           {showMonth && months && (
             <div style={{ marginTop: 8, display: "flex", gap: 6, flexWrap: "wrap" }}>
               {months.map(m => (
-                <Pill key={m} label={`${m.slice(5)}月`} active={(item.record_month||item.created_at?.slice(0,7))===m} onClick={() => { onMonthChange(item.id, m); setShowMonth(false); }} />
+                <button key={m} onClick={() => { onMonthChange(item.id, m); setShowMonth(false); }} style={{
+                  fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
+                  border: `1px solid ${(item.record_month||item.created_at?.slice(0,7))===m?"#333":"#e0e0e0"}`,
+                  background: (item.record_month||item.created_at?.slice(0,7))===m?"#111":"transparent",
+                  color: (item.record_month||item.created_at?.slice(0,7))===m?"#fff":"#888",
+                  fontFamily: "inherit"
+                }}>{m.slice(5)}月</button>
               ))}
             </div>
           )}
           {showForWho && (
             <div style={{ marginTop: 8, display: "flex", gap: 6 }}>
               {["はやて","ひとみ","ふたり"].map(f => (
-                <Pill key={f} label={f} active={item.for_who===f} onClick={() => { onForWhoChange(item.id, f); setShowForWho(false); }} />
+                <button key={f} onClick={() => { onForWhoChange(item.id, f); setShowForWho(false); }} style={{
+                  fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
+                  border: `1px solid ${item.for_who===f?"#333":"#e0e0e0"}`,
+                  background: item.for_who===f?"#111":"transparent",
+                  color: item.for_who===f?"#fff":"#888", fontFamily: "inherit"
+                }}>{f}</button>
               ))}
             </div>
           )}
           {showPaidBy && (
             <div style={{ marginTop: 8, display: "flex", gap: 6 }}>
               {["はやて","ひとみ"].map(p => (
-                <Pill key={p} label={p} active={item.paid_by===p} onClick={() => { onPaidByChange(item.id, p); setShowPaidBy(false); }} />
+                <button key={p} onClick={() => { onPaidByChange(item.id, p); setShowPaidBy(false); }} style={{
+                  fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
+                  border: `1px solid ${item.paid_by===p?"#333":"#e0e0e0"}`,
+                  background: item.paid_by===p?"#111":"transparent",
+                  color: item.paid_by===p?"#fff":"#888", fontFamily: "inherit"
+                }}>{p}</button>
               ))}
             </div>
           )}
@@ -706,17 +693,17 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
     try {
       await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "expense", title: t, amount: amt, paid_by: paidBy, for_who: forWho, tag, record_month: inputMonth, settler: "", receiver: "", settle_amount: 0 }) });
       fetchAll();
-    } catch(e) { notifyError("支出追加", e); }
+    } catch(e) { alert("追加エラー: " + e.message); }
   };
 
   const deleteExpense = async id => {
     setExpenses(prev => prev.filter(x => x.id !== id));
-    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch(e) { logError("支出削除", e); }
+    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
   };
 
   const updateExpense = async (id, fields) => {
     setExpenses(prev => prev.map(x => x.id === id ? { ...x, ...fields } : x));
-    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" }); } catch(e) { logError("支出更新", e); }
+    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" }); } catch {}
   };
 
   const doSettle = async () => {
@@ -726,7 +713,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
     try {
       await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "settlement", title: "", amount: 0, paid_by: "", for_who: "", tag: "", record_month: MONTHS[0], settler: settler||"", receiver: receiver||"", settle_amount: settleAmt||0 }) });
       fetchAll();
-    } catch(e) { notifyError("精算", e); }
+    } catch(e) { alert("精算エラー: " + e.message); }
   };
 
   const getKakeiboItems = () => {
@@ -772,7 +759,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>対象月</div>
               <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
                 {MONTHS.map(m => (
-                  <Pill key={m} label={`${m.slice(5)}月`} active={inputMonth===m} onClick={() => setInputMonth(m)} style={{ flexShrink: 0 }} />
+                  <button key={m} onClick={() => setInputMonth(m)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${inputMonth===m?"#333":"#e0e0e0"}`, background: inputMonth===m?"#111":"transparent", color: inputMonth===m?"#fff":"#888", fontFamily: "inherit", flexShrink: 0 }}>{m.slice(5)}月</button>
                 ))}
               </div>
             </div>
@@ -780,7 +767,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>支払った人</div>
               <div style={{ display: "flex", gap: 6 }}>
                 {["はやて","ひとみ"].map(a => (
-                  <Pill key={a} label={a} size="md" active={paidBy===a} onClick={() => setPaidBy(a)} />
+                  <button key={a} onClick={() => setPaidBy(a)} style={{ fontSize: 12, padding: "4px 12px", borderRadius: 10, cursor: "pointer", border: `1px solid ${paidBy===a?"#333":"#e0e0e0"}`, background: paidBy===a?"#111":"transparent", color: paidBy===a?"#fff":"#888", fontFamily: "inherit" }}>{a}</button>
                 ))}
               </div>
             </div>
@@ -788,7 +775,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>誰のための支出</div>
               <div style={{ display: "flex", gap: 6 }}>
                 {FOR_OPTIONS.map(a => (
-                  <Pill key={a} label={a} size="md" active={forWho===a} onClick={() => setForWho(a)} />
+                  <button key={a} onClick={() => setForWho(a)} style={{ fontSize: 12, padding: "4px 12px", borderRadius: 10, cursor: "pointer", border: `1px solid ${forWho===a?"#333":"#e0e0e0"}`, background: forWho===a?"#111":"transparent", color: forWho===a?"#fff":"#888", fontFamily: "inherit" }}>{a}</button>
                 ))}
               </div>
             </div>
@@ -803,7 +790,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
             <div style={{ display: "flex", gap: 8 }}>
               <div style={{ flex: 1, display: "flex", alignItems: "center", borderBottom: "1px solid #e0e0e0" }}>
                 <span style={{ fontSize: 14, color: "#aaa", marginRight: 4 }}>¥</span>
-                <input ref={amtRef} value={amount} onChange={e => setAmount(formatAmountInput(e.target.value))} onKeyDown={e => e.key==="Enter"&&addExpense()} placeholder="金額" type="text" inputMode="numeric"
+                <input ref={amtRef} value={amount} onChange={e => setAmount(e.target.value)} onKeyDown={e => e.key==="Enter"&&addExpense()} placeholder="金額" type="number"
                   style={{ flex: 1, border: "none", padding: "8px 0", fontSize: 14, outline: "none", background: "transparent" }}
                 />
               </div>
@@ -913,6 +900,101 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
   );
 }
 
+const REQUEST_SECTIONS = [
+  { key: "hayate", label: "はやて", color: "#a8c8f0", placeholder: "例：洗濯物をたたんでほしい" },
+  { key: "hitomi", label: "ひとみ", color: "#f4a7b9", placeholder: "例：連絡をこまめにしてほしい" },
+  { key: "fine", label: "罰金", color: "#f9d89c", placeholder: "例：約束を忘れたらコンビニでおごる" },
+];
+
+function RequestSection({ section, items, onAdd, onDelete, onEdit }) {
+  const [input, setInput] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editText, setEditText] = useState("");
+
+  const submit = () => {
+    const t = input.trim();
+    if (!t) return;
+    onAdd(section.key, t);
+    setInput("");
+  };
+
+  const saveEdit = () => {
+    const t = editText.trim();
+    if (t && editingId !== null) onEdit(editingId, t);
+    setEditingId(null);
+  };
+
+  return (
+    <div style={{ background: "#fafafa", borderRadius: 14, padding: "14px 16px", marginBottom: 16, border: "1px solid #f0f0f0" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+        <div style={{ width: 10, height: 10, borderRadius: "50%", background: section.color }} />
+        <div style={{ fontSize: 14, fontWeight: 700, color: "#111" }}>{section.label}</div>
+        <div style={{ fontSize: 11, color: "#bbb" }}>{items.length}件</div>
+      </div>
+      {items.length === 0 && <div style={{ fontSize: 13, color: "#ccc", padding: "6px 0 10px" }}>まだありません</div>}
+      {items.map(item => (
+        <div key={item.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "8px 0", borderBottom: "1px solid #f0f0f0" }}>
+          <div style={{ marginTop: 7, width: 5, height: 5, borderRadius: "50%", background: section.color, flexShrink: 0 }} />
+          {editingId === item.id ? (
+            <input
+              autoFocus
+              value={editText}
+              onChange={e => setEditText(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && saveEdit()}
+              onBlur={saveEdit}
+              style={{ flex: 1, border: "none", borderBottom: "1px solid #ccc", padding: "2px 0", fontSize: 14, outline: "none", background: "transparent", color: "#111", fontFamily: "inherit" }}
+            />
+          ) : (
+            <div
+              onClick={() => { setEditingId(item.id); setEditText(item.content); }}
+              style={{ flex: 1, fontSize: 14, color: "#222", lineHeight: 1.6, cursor: "text", wordBreak: "break-word" }}
+            >{item.content}</div>
+          )}
+          <button onClick={() => onDelete(item.id)} style={{ background: "none", border: "none", cursor: "pointer", color: "#ccc", fontSize: 16, padding: "0 2px", flexShrink: 0 }}>×</button>
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <input
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && submit()}
+          placeholder={section.placeholder}
+          style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "6px 0", fontSize: 14, outline: "none", background: "transparent", color: "#111", fontFamily: "inherit" }}
+        />
+        <button onClick={submit} style={{ background: section.color, border: "none", borderRadius: 8, color: "#333", fontSize: 12, padding: "6px 14px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>追加</button>
+      </div>
+    </div>
+  );
+}
+
+function RequestsTab({ requests, setRequests, fetchAll }) {
+  const add = async (section, content) => {
+    try {
+      await sbFetch("/requests", { method: "POST", body: JSON.stringify({ section, content }) });
+      fetchAll();
+    } catch (e) { alert("要望の追加エラー: " + e.message); }
+  };
+
+  const del = async id => {
+    setRequests(prev => prev.filter(x => x.id !== id));
+    try { await sbFetch(`/requests?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
+  };
+
+  const edit = async (id, content) => {
+    setRequests(prev => prev.map(x => x.id === id ? { ...x, content } : x));
+    try { await sbFetch(`/requests?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ content }), prefer: "return=minimal" }); } catch {}
+  };
+
+  return (
+    <div>
+      <div style={{ fontSize: 12, color: "#aaa", marginBottom: 14 }}>文字をタップで編集できます</div>
+      {REQUEST_SECTIONS.map(s => (
+        <RequestSection key={s.key} section={s} items={requests.filter(r => r.section === s.key)} onAdd={add} onDelete={del} onEdit={edit} />
+      ))}
+    </div>
+  );
+}
+
 function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
   const restoreExpense = async id => {
     const item = expTrash.find(x => x.id === id);
@@ -922,7 +1004,7 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
     try {
       await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "expense", title: rest.title, amount: rest.amount, paid_by: rest.paid_by, for_who: rest.for_who, settler: "", receiver: "", settle_amount: 0 }) });
       fetchAll();
-    } catch(e) { notifyError("支出復元", e); }
+    } catch {}
   };
   return (
     <div>
@@ -955,7 +1037,7 @@ function TrashTab({ trash, setTrash, setTasks, fetchAll }) {
     try {
       await sbFetch("/tasks", { method: "POST", body: JSON.stringify({ title: task.title, done: task.done, flagged: task.flagged||false, memos: task.memos||[], assignee: task.assignee, category: task.category, created_by: task.created_by, read_by: task.read_by||[] }) });
       fetchAll();
-    } catch(e) { notifyError("タスク復元", e); }
+    } catch {}
   };
   return (
     <div>
@@ -982,62 +1064,7 @@ function TrashTab({ trash, setTrash, setTasks, fetchAll }) {
 }
 
 
-function UpdatesTab() {
-  return (
-    <div>
-      {UPDATES.map((u, i) => (
-        <div key={i} style={{ borderBottom: "1px solid #f0f0f0", padding: "14px 0" }}>
-          <div style={{ fontSize: 11, color: "#bbb", marginBottom: 6 }}>{u.date}</div>
-          <ul style={{ margin: 0, paddingLeft: 18 }}>
-            {u.items.map((item, j) => (
-              <li key={j} style={{ fontSize: 13, color: "#333", lineHeight: 1.7 }}>{item}</li>
-            ))}
-          </ul>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// ネタツイート集(ユーザー選定のリスト)
-const FAKE_NEWS = [
-  "なんと、ジジアとババイ",
-  "誘拐犯「娘を返して欲しければ2千万用意しろ」\n父親「2千万というのは、1万円札を2千枚ってことか?」\n誘拐犯「ああ」\n父親「1万円札というのは、あの長方形の紙のやつか?」\n誘拐犯「ああ」\n父親「長方形というのは、全ての辺の長さが等しい四角形のことか?」\n誘拐犯「それはひし形ですね」",
-  "ぐへへへへ\n口では嫌がってもルンバは掃除機じゃねえか",
-  "なんと「イヌ」ができるちんちん",
-  "デブのミニマリストいたら面白い",
-  "「子供は泣くのが仕事だからね」と言いながら爪を剥がし始めるおばさん",
-  "キモ文法細木数子\nあなたが落ちるのは地獄わよ",
-  "【追い詰められたひろゆきに突如射し込む光】\nでもそれって、さっきひろゆきさんが言ってたことと矛盾してませんか?\nひろゆき「くっ……」\nあとこのデータの出典の大学、こんな大学ないですよね?\nひろゆき「うぅ……」\nあと岐阜って車じゃ行けないと思うんですけど、\nひろゆき「はい?」",
-  "【衝撃のニュース】\n壇蜜が改名「ガッツ」へ",
-  "ハンターハンターはボマーを事故で亡くしたゲンスルーがクレヨンで描いた漫画",
-  "花はゆっくり爆発している",
-  "漫画の0巻を見せると逃げる魚",
-  "とんでもない大嘘つきのおばさん「アタシ豚肉を生きたまま食べたことあるわよ。しかも奈良時代。」",
-  "クォーツ勘吉",
-  "蕎麦は打っても打たれるな",
-  "メンバーシップやってる担任「メンシでもお伝えした通り」",
-  "形容詞を知らないaiko「少し背の高さ〜」",
-  "要領を得ないマツコ「明るい女と暗い女がいるとして、あんたは明るくない方ね」\nAdo「...?まあ...暗いですね...」\n要領を得ないマツコ「いい女っていうのがいて、明るくない方の女はそれに該当する可能性が高いわよ」",
-  "バレー部が半分使ってる国",
-  "トロッコ問題 神プレイ集",
-  "【お会計】\n\nすみません\nすみません あのー 伝票の手書きの、ここ\n“おとうし代?” 、ですか?\n\n今日僕らお通しもらってない、んですけど\nはい 普通に あのー 最初にビール頼んで\nええ、他のは頼んだものと数とちゃんと合ってるんですけど\nこの お通しのところだけ、ちょっと…\n\nはい? ん? 牛?\nあーーー そういえばいましたね牛\nお店の外に牛、いましたわ  びっくりした \nはい\n\nアコーディオンみたいな鳴き声? 何が?\n牛が?\nあの牛アコーディオンみたいに鳴くんですか?\nいや 聞いてないです  けど\n音牛? おとうし? って 音の牛でおとうしなんですか? 音牛の代金?\n\n聞いてないです\nアコーディオンの音聞いてないです\nえ うそ\nちゃんと聞いてたら2000円だったんですか?\nじゃあこの“おとうし代 400円”って“音牛を見たこと”への料金ってこと?\nえー 鳴かないでくれて良かった〜\n\nいや待って\nこれ、じゃあ今から追加で1600円払ったらアコーディオンみたいな牛の鳴き声聞けるってことですか?\nあ、追加で聞くのは2500円かかるんだ\n\nえーーーー それ料金体系ちょっとおかしくないですか? だって僕らこのままだったらただの牛を見ただけじゃないですか\n\nえー 何それ ちょっと損した感じする…\nいや損したのかな 分かんないな\n\n(ファァ〜ン ♪♪♪)\n\nわっ えっ 聞こえた\nあれが音牛の鳴き声ですか?\nえーー  ほんとにアコーディオンじゃん\nすご\nとか言って店員さんが外でアコーディオン弾いてるんじゃないんですよね?\nマジか えーーー\nこれはお金取るんですか?\n今のは不可抗力ですよね あー良かった\n得した〜\n得したのかな 分かんないな",
-];
-
-function FakeNewsCard() {
-  const [dismissed, setDismissed] = useState(false);
-  const [news] = useState(() => FAKE_NEWS[Math.floor(Math.random() * FAKE_NEWS.length)]);
-  if (dismissed) return null;
-  return (
-    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, background: "#fff8f0", border: "1px solid #f0e0c8", borderRadius: 14, padding: "10px 14px", marginTop: 14 }}>
-      <div style={{ fontSize: 18, flexShrink: 0 }}>📰</div>
-      <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: "#333", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{news}</div>
-      <button onClick={() => setDismissed(true)} style={{ background: "none", border: "none", cursor: "pointer", color: "#bbb", fontSize: 16, padding: "0 2px", flexShrink: 0 }}>×</button>
-    </div>
-  );
-}
-
-const MAIN_TABS = ["tasks", "posts", "money"];
+const MAIN_TABS = ["tasks", "posts", "money", "requests"];
 
 function SwipeHandler({ tab, setTab, children }) {
   const startX = React.useRef(0);
@@ -1068,27 +1095,16 @@ function SwipeHandler({ tab, setTab, children }) {
   );
 }
 
-const TASKS_CACHE_KEY = "tasksuiyoichi-cache-tasks";
-const POSTS_CACHE_KEY = "tasksuiyoichi-cache-posts";
-const EXPENSES_CACHE_KEY = "tasksuiyoichi-cache-expenses";
-
-function loadCache(key) {
-  try { return JSON.parse(localStorage.getItem(key) || "[]"); } catch { return []; }
-}
-function saveCache(key, data) {
-  try { localStorage.setItem(key, JSON.stringify(data)); } catch {}
-}
-
 export default function App() {
   const [me, setMe] = useState(() => localStorage.getItem(ME_KEY) || null);
   const [tab, setTab] = useState("tasks");
-  // 起動直後は前回取得したキャッシュを即表示し、裏で最新データに差し替える(体感速度の改善)
-  const [tasks, setTasks] = useState(() => loadCache(TASKS_CACHE_KEY));
-  const [posts, setPosts] = useState(() => loadCache(POSTS_CACHE_KEY));
+  const [tasks, setTasks] = useState([]);
+  const [posts, setPosts] = useState([]);
   const [trash, setTrash] = useState([]);
   const [postsTrash, setPostsTrash] = useState([]);
-  const [expenses, setExpenses] = useState(() => loadCache(EXPENSES_CACHE_KEY));
+  const [expenses, setExpenses] = useState([]);
   const [expTrash, setExpTrash] = useState([]);
+  const [requests, setRequests] = useState([]);
   const [categories, setCategories] = useState(() => {
     try { return JSON.parse(localStorage.getItem(CAT_KEY) || JSON.stringify(DEFAULT_CATS)); } catch { return DEFAULT_CATS; }
   });
@@ -1098,18 +1114,17 @@ export default function App() {
   const fetchAll = useCallback(async () => {
     if (!me) return;
     try {
-      const [t, p, e] = await Promise.all([
+      const [t, p, e, r] = await Promise.all([
         sbFetch("/tasks?order=created_at.asc"),
         sbFetch("/posts?order=created_at.desc"),
-        sbFetch("/expenses?order=created_at.desc")
+        sbFetch("/expenses?order=created_at.desc"),
+        sbFetch("/requests?order=created_at.asc").catch(() => null)
       ]);
       setTasks(t || []);
       setPosts(p || []);
       setExpenses(e || []);
-      saveCache(TASKS_CACHE_KEY, t || []);
-      saveCache(POSTS_CACHE_KEY, p || []);
-      saveCache(EXPENSES_CACHE_KEY, e || []);
-    } catch(e) { logError("データ取得", e); }
+      if (r) setRequests(r);
+    } catch {}
   }, [me]);
 
   useEffect(() => {
@@ -1128,7 +1143,7 @@ export default function App() {
 
       ws.onopen = () => {
         // Subscribe to all 3 tables
-        ["tasks", "posts", "expenses"].forEach(table => {
+        ["tasks", "posts", "expenses", "requests"].forEach(table => {
           ws.send(JSON.stringify({
             topic: `realtime:public:${table}`,
             event: "phx_join",
@@ -1148,7 +1163,7 @@ export default function App() {
           if (msg.event === "postgres_changes" || (msg.payload && msg.payload.data && msg.payload.data.type)) {
             fetchAll();
           }
-        } catch(e) { logError("WebSocketメッセージ処理", e); }
+        } catch {}
       };
 
       ws.onclose = () => {
@@ -1194,14 +1209,12 @@ export default function App() {
     <SwipeHandler tab={tab} setTab={setTab}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "0 20px" }}>
         <div style={{ padding: "28px 0 0", display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v2</span></div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v3</span></div>
           <button onClick={handleLogout} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 20, fontSize: 11, color: "#aaa", padding: "3px 10px", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontFamily: "inherit" }}>
             <div style={{ width: 16, height: 16, borderRadius: "50%", background: me === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 700, color: "#555" }}>{me[0]}</div>
             {me}
           </button>
         </div>
-
-        <FakeNewsCard />
 
         {(() => {
           const TABS = [
@@ -1211,19 +1224,19 @@ export default function App() {
             ["posts-trash","🗑️",postsTrash.length,"#f4a7b9"],
             ["money","お金",0,"#a8d5ba"],
             ["exp-trash","🗑️",expTrash.length,"#a8d5ba"],
-            ["updates","🔔",0,"#c3b1e1"],
+            ["requests","要望",0,"#f9d89c"],
           ];
           return (
             <div style={{ marginTop: 12, marginBottom: 20 }}>
               <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
                 {TABS.map(([v, l, badge, color]) => {
                   const isActive = tab === v;
-                  const isSmall = v.includes("trash") || v === "updates";
+                  const isTrash = v.includes("trash");
                   return (
                     <button key={v} onClick={() => setTab(v)} style={{
                       border: "none", cursor: "pointer", fontFamily: "inherit",
-                      fontSize: isSmall ? 12 : 13,
-                      padding: isSmall ? "5px 8px" : "6px 14px",
+                      fontSize: isTrash ? 12 : 13,
+                      padding: isTrash ? "5px 8px" : "6px 14px",
                       borderRadius: 20,
                       background: isActive ? color : `${color}33`,
                       color: isActive ? "#fff" : "#666",
@@ -1231,7 +1244,7 @@ export default function App() {
                       flexShrink: 0,
                       position: "relative",
                       transition: "all 0.2s",
-                      marginRight: isSmall ? 8 : 0
+                      marginRight: isTrash ? 8 : 0
                     }}>
                       {l}
                       {badge > 0 && <span style={{ position: "absolute", top: -2, right: -2, background: "#e05", color: "#fff", borderRadius: 10, fontSize: 8, padding: "1px 4px", fontWeight: 700 }}>{badge}</span>}
@@ -1249,10 +1262,10 @@ export default function App() {
         {tab === "posts-trash" && <PostsTrashTab postsTrash={postsTrash} setPostsTrash={setPostsTrash} />}
         {tab === "money" && <MoneyTab me={me} expenses={expenses} setExpenses={setExpenses} fetchAll={fetchAll} />}
         {tab === "exp-trash" && <ExpTrashTab expTrash={expTrash} setExpTrash={setExpTrash} setExpenses={setExpenses} fetchAll={fetchAll} />}
-        {tab === "updates" && <UpdatesTab />}
+        {tab === "requests" && <RequestsTab requests={requests} setRequests={setRequests} fetchAll={fetchAll} />}
 
         <div style={{ marginTop: 32, fontSize: 12, color: "#ccc", textAlign: "center", paddingBottom: 40 }}>
-          ログイン中: {me} · リアルタイム自動更新
+          ログイン中: {me} · 4秒ごとに自動更新
         </div>
       </div>
     </SwipeHandler>
