@@ -37,7 +37,67 @@ function formatDateShort(iso) {
   return d.toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" });
 }
 
-function fmt(n) { return "¥" + Math.round(n).toLocaleString(); }
+// 金額表示: 端末の言語設定に左右されないよう ja-JP 固定。マイナスは「-¥1,234」の形にする
+function fmt(n) {
+  const v = Math.round(Number(n) || 0);
+  return (v < 0 ? "-¥" : "¥") + Math.abs(v).toLocaleString("ja-JP");
+}
+
+// ---- 金額まわりの共通処理 ----
+const MAX_AMOUNT = 99999999; // 1件あたりの上限（1億円未満）。桁の打ち間違い防止
+
+// DBの amount を数値として扱う（文字列やnullが来ても計算が壊れないように）
+function amountOf(e) {
+  const n = Number(e?.amount);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// 入力文字列の正規化: 全角数字・全角記号を半角にし、カンマ・¥・円・空白を取り除く
+function normalizeAmountText(raw) {
+  return String(raw ?? "").normalize("NFKC").replace(/[,\s¥円]/g, "");
+}
+
+// 入力欄の表示用: 数字だけならカンマ区切りに整形。小数点などが混ざっていたら手を加えず残す
+// （勝手に記号を消すと「980.5」が「9,805」になってしまうため）
+function formatAmountInput(raw) {
+  const s = normalizeAmountText(raw);
+  if (!/^\d*$/.test(s)) return raw;
+  if (!s) return "";
+  return s.replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+// 登録時の金額チェック。1円単位の正の整数だけを受け付ける
+function parseAmount(raw) {
+  const s = normalizeAmountText(raw);
+  if (!s) return { error: "金額を入力してください" };
+  if (!/^\d+$/.test(s)) return { error: "金額は1円単位の数字で入力してください（小数点・マイナス・記号は使えません）" };
+  const v = parseInt(s, 10);
+  if (v <= 0) return { error: "0円より大きい金額を入力してください" };
+  if (v > MAX_AMOUNT) return { error: `金額が大きすぎます（${fmt(MAX_AMOUNT)}まで）` };
+  return { value: v };
+}
+
+// 支出のうち person が負担する額（1円単位）。精算と家計簿で必ずこの関数を使う。
+// 「ふたり」の支出は折半し、奇数円の端数1円はこれまで通り ひとみ 側に寄せる。
+function shareOf(e, person) {
+  const a = amountOf(e);
+  if (e.for_who === "はやて" || e.for_who === "ひとみ") return e.for_who === person ? a : 0;
+  const half = Math.floor(a / 2);
+  return person === "はやて" ? half : a - half;
+}
+
+function monthKey(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+// 支出の対象月。record_month が無い古いデータは、作成日時を端末の時刻（日本時間）で月に直す
+// （created_at はUTCなので先頭7文字をそのまま使うと、毎月1日の0〜9時の分が前月になる）
+function expenseMonth(e) {
+  if (e.record_month) return e.record_month;
+  if (!e.created_at) return "";
+  const d = new Date(e.created_at);
+  return isNaN(d.getTime()) ? String(e.created_at).slice(0, 7) : monthKey(d);
+}
 
 function Linkify({ text }) {
   const parts = text.split(/(https?:\/\/[^\s]+)/g);
@@ -297,14 +357,18 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
   const markRead = ids => setReadIds(prev => Array.from(new Set([...prev, ...ids])));
 
   useEffect(() => {
-    markRead(posts.map(p => p.id));
-    // Supabaseのread_byも更新
-    const unread = posts.filter(p => !(p.read_by||[]).includes(me));
-    unread.forEach(async p => {
-      const read_by = [...new Set([...(p.read_by||[]), me])];
-      try { await sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by }), prefer: "return=minimal" }); } catch {}
-    });
-    if (unread.length > 0) fetchAll();
+    // タブを開いた瞬間に既読にするとNEWバッジが一瞬で消えて見えないため、少し待ってから既読にする（v2の挙動）
+    const timer = setTimeout(() => {
+      markRead(posts.map(p => p.id));
+      // Supabaseのread_byも更新
+      const unread = posts.filter(p => !(p.read_by||[]).includes(me));
+      unread.forEach(async p => {
+        const read_by = [...new Set([...(p.read_by||[]), me])];
+        try { await sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by }), prefer: "return=minimal" }); } catch {}
+      });
+      if (unread.length > 0) fetchAll();
+    }, 1500);
+    return () => clearTimeout(timer);
   }, []);
 
   const [image, setImage] = useState(null);
@@ -461,13 +525,19 @@ function buildTagColors(tags) {
   return map;
 }
 
+// 精算対象（最新の精算バーより新しい支出）を取り出す。expenses は created_at の新しい順
+function unsettledItems(expenses) {
+  const lastBarIdx = expenses.findIndex(e => e.type === "settlement");
+  return (lastBarIdx === -1 ? expenses : expenses.slice(0, lastBarIdx)).filter(e => e.type !== "settlement");
+}
+
 function calcSettlement(expenses) {
   let hB=0,tB=0,hP=0,tP=0;
   expenses.forEach(e => {
-    if (e.for_who==="はやて") hB+=e.amount;
-    else if (e.for_who==="ひとみ") tB+=e.amount;
-    else { hB+=Math.floor(e.amount/2); tB+=Math.ceil(e.amount/2); }
-    if (e.paid_by==="はやて") hP+=e.amount; else tP+=e.amount;
+    const a = amountOf(e);
+    hB += shareOf(e, "はやて");
+    tB += shareOf(e, "ひとみ");
+    if (e.paid_by==="はやて") hP+=a; else tP+=a;
   });
   const hBal=hP-hB, tBal=tP-tB;
   let settler=null,receiver=null,settleAmt=0;
@@ -476,11 +546,10 @@ function calcSettlement(expenses) {
   return {hP,tP,hB,tB,hBal,tBal,settler,receiver,settleAmt};
 }
 
+// 今月から6か月分。必ず「1日」で計算する（31日に setMonth すると前月が飛んで同じ月が重複するため）
 function getMonths() {
-  return Array.from({ length: 6 }, (_, i) => {
-    const d = new Date(); d.setMonth(d.getMonth() - i);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const now = new Date();
+  return Array.from({ length: 6 }, (_, i) => monthKey(new Date(now.getFullYear(), now.getMonth() - i, 1)));
 }
 
 function PieChart({ data, total, tagColors }) {
@@ -501,7 +570,10 @@ function PieChart({ data, total, tagColors }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
       <svg width={size} height={size} style={{ flexShrink: 0 }}>
-        {slices.map((s, i) => <path key={i} d={s.path} fill={tagColors[s.tag]||"#ddd"} stroke="#fff" strokeWidth={1.5} />)}
+        {/* 1カテゴリで100%のときは始点と終点が同じ点になり弧が描けないため、円で描く */}
+        {slices.map((s, i) => s.pct >= 0.9999
+          ? <circle key={i} cx={cx} cy={cy} r={r} fill={tagColors[s.tag]||"#ddd"} />
+          : <path key={i} d={s.path} fill={tagColors[s.tag]||"#ddd"} stroke="#fff" strokeWidth={1.5} />)}
         <circle cx={cx} cy={cy} r={r * 0.52} fill="#fff" />
         <text x={cx} y={cy - 6} textAnchor="middle" fontSize={9} fill="#aaa">合計</text>
         <text x={cx} y={cy + 10} textAnchor="middle" fontSize={12} fontWeight="bold" fill="#111">{fmt(total)}</text>
@@ -598,7 +670,7 @@ function MoneyItem({ item, onDelete, onTagChange, onMonthChange, months, onForWh
             <span onClick={() => { setShowTags(!showTags); setShowForWho(false); setShowPaidBy(false); setShowMonth(false); }} style={{ fontSize: 10, color: "#555", background: (tagColors[item.tag]||"#eee"), borderRadius: 8, padding: "1px 6px", cursor: "pointer", opacity: 0.8 }}>{item.tag||"未分類"} ✎</span>
             {onMonthChange && (
               <span onClick={() => { setShowMonth(!showMonth); setShowTags(false); setShowForWho(false); setShowPaidBy(false); }} style={{ fontSize: 10, color: "#888", background: "#f0f0f0", borderRadius: 8, padding: "1px 6px", cursor: "pointer" }}>
-                {(item.record_month || item.created_at?.slice(0,7) || "").slice(5)}月 ✎
+                {expenseMonth(item).slice(5)}月 ✎
               </span>
             )}
             <span style={{ fontSize: 10, color: "#bbb" }}>{formatDateShort(item.created_at)}</span>
@@ -613,9 +685,9 @@ function MoneyItem({ item, onDelete, onTagChange, onMonthChange, months, onForWh
               {months.map(m => (
                 <button key={m} onClick={() => { onMonthChange(item.id, m); setShowMonth(false); }} style={{
                   fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
-                  border: `1px solid ${(item.record_month||item.created_at?.slice(0,7))===m?"#333":"#e0e0e0"}`,
-                  background: (item.record_month||item.created_at?.slice(0,7))===m?"#111":"transparent",
-                  color: (item.record_month||item.created_at?.slice(0,7))===m?"#fff":"#888",
+                  border: `1px solid ${expenseMonth(item)===m?"#333":"#e0e0e0"}`,
+                  background: expenseMonth(item)===m?"#111":"transparent",
+                  color: expenseMonth(item)===m?"#fff":"#888",
                   fontFamily: "inherit"
                 }}>{m.slice(5)}月</button>
               ))}
@@ -653,7 +725,7 @@ function MoneyItem({ item, onDelete, onTagChange, onMonthChange, months, onForWh
   );
 }
 
-function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
+function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
   const MONTHS = getMonths();
   const [mtab, setMtab] = useState("input");
   const [title, setTitle] = useState("");
@@ -667,7 +739,11 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
 
   useEffect(() => { localStorage.setItem(EXP_TAG_KEY, JSON.stringify(tags)); }, [tags]);
 
-  const tagColors = buildTagColors(tags);
+  // タグはこれまで通り端末ごと(localStorage)に保存するが、表示・選択・集計では
+  // 実際の支出に付いているタグ（相手の端末で追加したタグなど）も含める
+  const allTags = [...tags];
+  expenses.forEach(e => { if (e.type !== "settlement" && e.tag && !allTags.includes(e.tag)) allTags.push(e.tag); });
+  const tagColors = buildTagColors(allTags);
 
   const addNewTag = (t) => {
     if (!t.trim() || tags.includes(t.trim())) return;
@@ -679,60 +755,103 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
   const [showConfirm, setShowConfirm] = useState(false);
   const [cracker, setCracker] = useState(false);
   const amtRef = useRef();
+  const submittingRef = useRef(false);   // 追加ボタンの連打で二重登録しないように
+  const composingRef = useRef(false);    // 日本語入力(IME)の変換中は整形しない
 
-  const lastBarIdx = expenses.findIndex(e => e.type === "settlement");
-  const activeItems = (lastBarIdx === -1 ? expenses : expenses.slice(0, lastBarIdx)).filter(e => e.type !== "settlement");
+  const activeItems = unsettledItems(expenses);
   const { hP, tP, hB, tB, hBal, tBal, settler, receiver, settleAmt } = calcSettlement(activeItems);
-  const total = activeItems.reduce((s, e) => s + e.amount, 0);
+  const total = activeItems.reduce((s, e) => s + amountOf(e), 0);
+  const amountCheck = amount ? parseAmount(amount) : null;
 
   const addExpense = async () => {
-    const amt = parseInt(amount.replace(/[^0-9]/g, ""));
+    if (submittingRef.current) return;
     const t = title.trim();
-    if (!t || isNaN(amt) || amt <= 0) return;
+    if (!t) { alert("品名を入力してください"); return; }
+    const parsed = parseAmount(amount);
+    if (parsed.error) { alert(parsed.error); amtRef.current?.focus(); return; }
+    submittingRef.current = true;
+    const prevTitle = title, prevAmount = amount;
     setTitle(""); setAmount("");
     try {
-      await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "expense", title: t, amount: amt, paid_by: paidBy, for_who: forWho, tag, record_month: inputMonth, settler: "", receiver: "", settle_amount: 0 }) });
+      await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "expense", title: t, amount: parsed.value, paid_by: paidBy, for_who: forWho, tag, record_month: inputMonth, settler: "", receiver: "", settle_amount: 0 }) });
       fetchAll();
-    } catch(e) { alert("追加エラー: " + e.message); }
+    } catch(e) {
+      // 保存できなかったときは入力内容を戻して、そのまま再試行できるようにする
+      setTitle(prevTitle); setAmount(prevAmount);
+      alert("追加エラー（登録されていません）: " + e.message);
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   const deleteExpense = async id => {
+    const idx = expenses.findIndex(x => x.id === id);
+    if (idx === -1) return;
+    const item = expenses[idx];
+    // 削除時点で精算済みだったか（最新の精算バーより古いか）を記録しておき、復元時の扱いに使う
+    const lastBarIdx = expenses.findIndex(e => e.type === "settlement");
+    const wasSettled = lastBarIdx !== -1 && idx > lastBarIdx;
+    setExpTrash(t => [{ ...item, deletedAt: new Date().toISOString(), wasSettled }, ...t]);
     setExpenses(prev => prev.filter(x => x.id !== id));
-    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
+    try {
+      await sbFetch(`/expenses?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" });
+    } catch(e) {
+      setExpTrash(t => t.filter(x => x.id !== id));
+      alert("削除エラー（削除されていません）: " + e.message);
+      fetchAll();
+    }
   };
 
   const updateExpense = async (id, fields) => {
     setExpenses(prev => prev.map(x => x.id === id ? { ...x, ...fields } : x));
-    try { await sbFetch(`/expenses?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" }); } catch {}
+    try {
+      await sbFetch(`/expenses?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" });
+    } catch(e) {
+      alert("変更を保存できませんでした: " + e.message);
+      fetchAll(); // 画面をDBの状態に戻す
+    }
   };
 
   const doSettle = async () => {
     setShowConfirm(false);
-    setCracker(true);
-    setTimeout(() => setCracker(false), 100);
     try {
-      await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "settlement", title: "", amount: 0, paid_by: "", for_who: "", tag: "", record_month: MONTHS[0], settler: settler||"", receiver: receiver||"", settle_amount: settleAmt||0 }) });
+      // 精算バーを入れる直前に最新データで計算し直す。
+      // 相手がちょうど追加した支出が画面に未反映のまま「精算済み」扱いになるのを防ぐ
+      const latest = (await sbFetch("/expenses?order=created_at.desc")) || [];
+      const items = unsettledItems(latest);
+      const s = calcSettlement(items);
+      const latestTotal = items.reduce((sum, e) => sum + amountOf(e), 0);
+      if (items.length !== activeItems.length || latestTotal !== total || s.settleAmt !== settleAmt || s.settler !== settler) {
+        setExpenses(latest);
+        alert("精算の直前に支出が更新されていました。最新の金額を確認してから、もう一度「精算する」を押してください。");
+        return;
+      }
+      await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "settlement", title: "", amount: 0, paid_by: "", for_who: "", tag: "", record_month: MONTHS[0], settler: s.settler||"", receiver: s.receiver||"", settle_amount: s.settleAmt||0 }) });
+      setCracker(true);
+      setTimeout(() => setCracker(false), 100);
       fetchAll();
-    } catch(e) { alert("精算エラー: " + e.message); }
+    } catch(e) { alert("精算エラー（精算されていません）: " + e.message); }
   };
 
+  // 家計簿で数える額。「ふたり」表示は全額、個人表示はその人の負担分（精算と同じ shareOf で計算）
+  // → はやて ＋ ひとみ ＝ ふたり の合計が1円単位で一致する
+  const kakeiboAmount = e => kakeiboTarget === "ふたり" ? amountOf(e) : shareOf(e, kakeiboTarget);
   const getKakeiboItems = () => {
-    const mi = expenses.filter(e => e.type !== "settlement" && (e.record_month || e.created_at?.slice(0,7)) === viewMonth);
+    const mi = expenses.filter(e => e.type !== "settlement" && expenseMonth(e) === viewMonth);
     if (kakeiboTarget === "ふたり") return mi;
-    return mi.filter(e => e.for_who === kakeiboTarget || e.for_who === "ふたり");
+    const other = kakeiboTarget === "はやて" ? "ひとみ" : "はやて";
+    return mi.filter(e => e.for_who !== other);
   };
   const kakeiboItems = getKakeiboItems();
-  const kakeiboTotal = kakeiboItems.reduce((s, e) => {
-    if (kakeiboTarget !== "ふたり" && e.for_who === "ふたり") return s + Math.floor(e.amount / 2);
-    return s + e.amount;
-  }, 0);
-  const tagData = tags.map(t => {
-    const amt = kakeiboItems.filter(e => e.tag === t).reduce((s, e) => {
-      if (kakeiboTarget !== "ふたり" && e.for_who === "ふたり") return s + Math.floor(e.amount / 2);
-      return s + e.amount;
-    }, 0);
-    return { tag: t, amount: amt };
-  }).filter(d => d.amount > 0);
+  const kakeiboTotal = kakeiboItems.reduce((s, e) => s + kakeiboAmount(e), 0);
+  // カテゴリ別の内訳。タグ無し（復元データ等）は「未分類」、この端末に無いタグも漏らさず集計する
+  const tagTotals = {};
+  kakeiboItems.forEach(e => { const k = e.tag || "未分類"; tagTotals[k] = (tagTotals[k] || 0) + kakeiboAmount(e); });
+  const tagOrder = [...allTags, "未分類"];
+  const tagData = Object.keys(tagTotals)
+    .sort((a, b) => tagOrder.indexOf(a) - tagOrder.indexOf(b))
+    .map(t => ({ tag: t, amount: tagTotals[t] }))
+    .filter(d => d.amount > 0);
 
   const tabStyle = v => ({
     border: "none", cursor: "pointer", fontFamily: "inherit", fontSize: 12,
@@ -757,7 +876,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
             <div style={{ fontSize: 12, color: "#888", marginBottom: 10 }}>支出を追加</div>
             <div style={{ marginBottom: 10 }}>
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>対象月</div>
-              <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+              <div data-noswipe style={{ display: "flex", gap: 6, overflowX: "auto" }}>
                 {MONTHS.map(m => (
                   <button key={m} onClick={() => setInputMonth(m)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${inputMonth===m?"#333":"#e0e0e0"}`, background: inputMonth===m?"#111":"transparent", color: inputMonth===m?"#fff":"#888", fontFamily: "inherit", flexShrink: 0 }}>{m.slice(5)}月</button>
                 ))}
@@ -781,7 +900,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
             </div>
             <div style={{ marginBottom: 10 }}>
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>カテゴリ</div>
-              <TagSelector value={tag} onChange={setTag} tags={tags} tagColors={tagColors} onAddTag={addNewTag} />
+              <TagSelector value={tag} onChange={setTag} tags={allTags} tagColors={tagColors} onAddTag={addNewTag} />
             </div>
             <input value={title} onChange={e => setTitle(e.target.value)} placeholder="品名"
               onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); amtRef.current?.focus(); } }}
@@ -790,16 +909,22 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
             <div style={{ display: "flex", gap: 8 }}>
               <div style={{ flex: 1, display: "flex", alignItems: "center", borderBottom: "1px solid #e0e0e0" }}>
                 <span style={{ fontSize: 14, color: "#aaa", marginRight: 4 }}>¥</span>
-                <input ref={amtRef} value={amount} onChange={e => setAmount(e.target.value)} onKeyDown={e => e.key==="Enter"&&addExpense()} placeholder="金額" type="number"
+                <input ref={amtRef} value={amount}
+                  onChange={e => setAmount(composingRef.current ? e.target.value : formatAmountInput(e.target.value))}
+                  onCompositionStart={() => { composingRef.current = true; }}
+                  onCompositionEnd={e => { composingRef.current = false; setAmount(formatAmountInput(e.currentTarget.value)); }}
+                  onKeyDown={e => e.key==="Enter" && !e.nativeEvent.isComposing && addExpense()}
+                  placeholder="金額" type="text" inputMode="numeric" autoComplete="off"
                   style={{ flex: 1, border: "none", padding: "8px 0", fontSize: 14, outline: "none", background: "transparent" }}
                 />
               </div>
               <button onClick={addExpense} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 13, padding: "8px 16px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>追加</button>
             </div>
+            {amountCheck?.error && <div style={{ fontSize: 11, color: "#e05", marginTop: 6 }}>{amountCheck.error}</div>}
           </div>
-          {activeItems.length === 0
+          {expenses.length === 0
             ? <div style={{ textAlign: "center", padding: "40px 0", color: "#ccc", fontSize: 13 }}>支出がありません</div>
-            : expenses.map(item => <MoneyItem key={item.id} item={item} onDelete={deleteExpense} onTagChange={(id,t)=>updateExpense(id,{tag:t})} onMonthChange={(id,m)=>updateExpense(id,{record_month:m})} months={MONTHS} onForWhoChange={(id,f)=>updateExpense(id,{for_who:f})} onPaidByChange={(id,p)=>updateExpense(id,{paid_by:p})} tags={tags} tagColors={tagColors} />)
+            : expenses.map(item => <MoneyItem key={item.id} item={item} onDelete={deleteExpense} onTagChange={(id,t)=>updateExpense(id,{tag:t})} onMonthChange={(id,m)=>updateExpense(id,{record_month:m})} months={MONTHS} onForWhoChange={(id,f)=>updateExpense(id,{for_who:f})} onPaidByChange={(id,p)=>updateExpense(id,{paid_by:p})} tags={allTags} tagColors={tagColors} />)
           }
         </>
       )}
@@ -866,7 +991,7 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
 
       {mtab === "kakeibo" && (
         <>
-          <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto" }}>
+          <div data-noswipe style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto" }}>
             {MONTHS.map(m => (
               <button key={m} onClick={() => setViewMonth(m)} style={{ border: "none", cursor: "pointer", fontFamily: "inherit", fontSize: 12, padding: "4px 12px", borderRadius: 20, flexShrink: 0, background: viewMonth===m?"#111":"#f0f0f0", color: viewMonth===m?"#fff":"#666", fontWeight: viewMonth===m?600:400 }}>{m.slice(5)}月</button>
             ))}
@@ -890,7 +1015,10 @@ function MoneyTab({ me, expenses, setExpenses, fetchAll }) {
                   <div style={{ fontSize: 13, color: "#111", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{item.title}</div>
                   <div style={{ fontSize: 11, color: "#bbb" }}>{item.tag||"未分類"} · {item.paid_by} · {item.for_who}</div>
                 </div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: "#111" }}>{fmt(item.amount)}</div>
+                <div style={{ textAlign: "right", flexShrink: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "#111" }}>{fmt(kakeiboAmount(item))}</div>
+                  {kakeiboAmount(item) !== amountOf(item) && <div style={{ fontSize: 10, color: "#bbb" }}>全額 {fmt(item.amount)}</div>}
+                </div>
               </div>
             ))
           }
@@ -999,12 +1127,22 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
   const restoreExpense = async id => {
     const item = expTrash.find(x => x.id === id);
     if (!item) return;
-    const { deletedAt, ...rest } = item;
-    setExpTrash(t => t.filter(x => x.id !== id));
+    const body = {
+      type: "expense", title: item.title, amount: amountOf(item), paid_by: item.paid_by, for_who: item.for_who,
+      tag: item.tag ?? null,
+      // 対象月を必ず引き継ぐ（無い古いデータは元の作成日時から求める）
+      record_month: expenseMonth(item) || null,
+      settler: "", receiver: "", settle_amount: 0
+    };
+    // 削除時点で精算済みだった支出は、元の作成日時で戻して「精算済み」の位置に置く。
+    // （今の日時で戻すと未精算に入り直して、同じ支出を二重に精算してしまう）
+    // 未精算だった支出は今の日時で戻す（削除後に精算していても、次の精算に含まれるように）
+    if (item.wasSettled && item.created_at) body.created_at = item.created_at;
     try {
-      await sbFetch("/expenses", { method: "POST", body: JSON.stringify({ type: "expense", title: rest.title, amount: rest.amount, paid_by: rest.paid_by, for_who: rest.for_who, settler: "", receiver: "", settle_amount: 0 }) });
+      await sbFetch("/expenses", { method: "POST", body: JSON.stringify(body) });
+      setExpTrash(t => t.filter(x => x.id !== id)); // 保存できてからゴミ箱から消す
       fetchAll();
-    } catch {}
+    } catch(e) { alert("復元エラー（復元されていません）: " + e.message); }
   };
   return (
     <div>
@@ -1019,7 +1157,7 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
             <div key={item.id} style={{ borderBottom: "1px solid #f0f0f0", padding: "12px 0", display: "flex", alignItems: "center", gap: 12 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 14, color: "#aaa", textDecoration: "line-through", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{item.title}</div>
-                <div style={{ fontSize: 11, color: "#ccc", marginTop: 2 }}>{fmt(item.amount)} · {item.paid_by}が支払 · 削除: {formatDateShort(item.deletedAt)}</div>
+                <div style={{ fontSize: 11, color: "#ccc", marginTop: 2 }}>{fmt(item.amount)} · {item.paid_by}が支払 · {item.for_who} · {item.tag||"未分類"} · {expenseMonth(item).slice(5)}月分{item.wasSettled ? " · 精算済み" : ""} · 削除: {formatDateShort(item.deletedAt)}</div>
               </div>
               <button onClick={() => restoreExpense(item.id)} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 12, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>復元</button>
             </div>
@@ -1063,23 +1201,64 @@ function TrashTab({ trash, setTrash, setTasks, fetchAll }) {
   );
 }
 
+// つぶやきのゴミ箱（これまで未定義で、🗑️を押すとアプリ全体が真っ白になっていた）
+function PostsTrashTab({ postsTrash, setPostsTrash, fetchAll }) {
+  const restorePost = async item => {
+    try {
+      await sbFetch("/posts", { method: "POST", body: JSON.stringify({ author: item.author, content: item.content || "", image: item.image || null, likes: item.likes || {}, comments: item.comments || [], created_by: item.created_by || item.author, read_by: item.read_by || [] }) });
+      setPostsTrash(t => t.filter(x => x.id !== item.id));
+      fetchAll();
+    } catch(e) { alert("復元エラー（復元されていません）: " + e.message); }
+  };
+  return (
+    <div>
+      {postsTrash.length === 0 ? (
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
+      ) : (
+        <>
+          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+            <button onClick={() => setPostsTrash([])} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, fontSize: 12, color: "#aaa", padding: "4px 12px", cursor: "pointer", fontFamily: "inherit" }}>すべて削除</button>
+          </div>
+          {postsTrash.map(item => (
+            <div key={item.id} style={{ borderBottom: "1px solid #f0f0f0", padding: "14px 0", display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ width: 30, height: 30, borderRadius: "50%", background: item.author === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 600, color: "#555", flexShrink: 0 }}>{(item.author||"?")[0]}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 14, color: "#aaa", textDecoration: "line-through", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{item.content || (item.image ? "（写真）" : "")}</div>
+                <div style={{ fontSize: 11, color: "#ccc", marginTop: 3 }}>{item.author} · 削除: {formatDate(item.deletedAt)}</div>
+              </div>
+              <button onClick={() => restorePost(item)} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 12, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>復元</button>
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
 
 const MAIN_TABS = ["tasks", "posts", "money", "requests"];
+// ゴミ箱タブ → 所属するメインタブ（スワイプ時の位置判定用）
+const TRASH_PARENT = { "task-trash": "tasks", "posts-trash": "posts", "exp-trash": "money" };
 
 function SwipeHandler({ tab, setTab, children }) {
   const startX = React.useRef(0);
   const startY = React.useRef(0);
+  const ignore = React.useRef(false);
 
   const onTouchStart = e => {
     startX.current = e.touches[0].clientX;
     startY.current = e.touches[0].clientY;
+    // 横スクロールする行（タブ一覧・月の選択）の上で始まった操作はスワイプとして扱わない
+    ignore.current = !!(e.target.closest && e.target.closest("[data-noswipe]"));
   };
 
   const onTouchEnd = e => {
+    if (ignore.current) return;
     const dx = e.changedTouches[0].clientX - startX.current;
     const dy = e.changedTouches[0].clientY - startY.current;
     if (Math.abs(dx) < 60 || Math.abs(dy) > Math.abs(dx)) return;
-    const idx = MAIN_TABS.findIndex(t => tab === t || tab === t + "-trash" || (t === "tasks" && tab === "task-trash"));
+    const idx = MAIN_TABS.indexOf(TRASH_PARENT[tab] || tab);
+    if (idx === -1) return;
     if (dx < 0 && idx < MAIN_TABS.length - 1) setTab(MAIN_TABS[idx + 1]);
     if (dx > 0 && idx > 0) setTab(MAIN_TABS[idx - 1]);
   };
@@ -1105,6 +1284,7 @@ export default function App() {
   const [expenses, setExpenses] = useState([]);
   const [expTrash, setExpTrash] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [loadError, setLoadError] = useState(false);
   const [categories, setCategories] = useState(() => {
     try { return JSON.parse(localStorage.getItem(CAT_KEY) || JSON.stringify(DEFAULT_CATS)); } catch { return DEFAULT_CATS; }
   });
@@ -1124,7 +1304,12 @@ export default function App() {
       setPosts(p || []);
       setExpenses(e || []);
       if (r) setRequests(r);
-    } catch {}
+      setLoadError(false);
+    } catch(err) {
+      // 読み込み失敗時は前回のデータを残したまま、画面に注意を出す（「データが消えた」と誤解しないように）
+      console.error("[データ取得]", err);
+      setLoadError(true);
+    }
   }, [me]);
 
   useEffect(() => {
@@ -1137,8 +1322,10 @@ export default function App() {
     let reconnectTimer;
     let heartbeatTimer;
     let ref = 1;
+    let disposed = false; // 後始末後は再接続しない（ユーザー切替のたびに古い接続が増え続けるのを防ぐ）
 
     const connect = () => {
+      if (disposed) return;
       ws = new WebSocket(REALTIME_URL);
 
       ws.onopen = () => {
@@ -1168,7 +1355,7 @@ export default function App() {
 
       ws.onclose = () => {
         clearInterval(heartbeatTimer);
-        reconnectTimer = setTimeout(connect, 3000);
+        if (!disposed) reconnectTimer = setTimeout(connect, 3000);
       };
 
       ws.onerror = () => ws.close();
@@ -1177,6 +1364,7 @@ export default function App() {
     connect();
 
     return () => {
+      disposed = true;
       clearInterval(heartbeatTimer);
       clearTimeout(reconnectTimer);
       if (ws) ws.close();
@@ -1228,7 +1416,7 @@ export default function App() {
           ];
           return (
             <div style={{ marginTop: 12, marginBottom: 20 }}>
-              <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
+              <div data-noswipe style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
                 {TABS.map(([v, l, badge, color]) => {
                   const isActive = tab === v;
                   const isTrash = v.includes("trash");
@@ -1256,16 +1444,23 @@ export default function App() {
           );
         })()}
 
+        {loadError && (
+          <div style={{ background: "#fff4f4", border: "1px solid #ffd6d6", borderRadius: 10, padding: "8px 12px", marginBottom: 16, fontSize: 12, color: "#c03", display: "flex", alignItems: "center", gap: 8 }}>
+            <span style={{ flex: 1 }}>⚠️ データを読み込めませんでした。表示が古いか空になっている可能性があります。</span>
+            <button onClick={fetchAll} style={{ background: "none", border: "1px solid #f0b0b0", borderRadius: 8, fontSize: 11, color: "#c03", padding: "3px 10px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>再読み込み</button>
+          </div>
+        )}
+
         {tab === "tasks" && <TasksTab me={me} tasks={tasks} setTasks={setTasks} trash={trash} setTrash={setTrash} categories={categories} setCategories={setCategories} fetchAll={fetchAll} />}
         {tab === "task-trash" && <TrashTab trash={trash} setTrash={setTrash} setTasks={setTasks} fetchAll={fetchAll} />}
         {tab === "posts" && <PostsTab me={me} posts={posts} setPosts={setPosts} postsTrash={postsTrash} setPostsTrash={setPostsTrash} fetchAll={fetchAll} />}
-        {tab === "posts-trash" && <PostsTrashTab postsTrash={postsTrash} setPostsTrash={setPostsTrash} />}
-        {tab === "money" && <MoneyTab me={me} expenses={expenses} setExpenses={setExpenses} fetchAll={fetchAll} />}
+        {tab === "posts-trash" && <PostsTrashTab postsTrash={postsTrash} setPostsTrash={setPostsTrash} fetchAll={fetchAll} />}
+        {tab === "money" && <MoneyTab me={me} expenses={expenses} setExpenses={setExpenses} setExpTrash={setExpTrash} fetchAll={fetchAll} />}
         {tab === "exp-trash" && <ExpTrashTab expTrash={expTrash} setExpTrash={setExpTrash} setExpenses={setExpenses} fetchAll={fetchAll} />}
         {tab === "requests" && <RequestsTab requests={requests} setRequests={setRequests} fetchAll={fetchAll} />}
 
         <div style={{ marginTop: 32, fontSize: 12, color: "#ccc", textAlign: "center", paddingBottom: 40 }}>
-          ログイン中: {me} · 4秒ごとに自動更新
+          ログイン中: {me} · リアルタイム自動更新
         </div>
       </div>
     </SwipeHandler>
