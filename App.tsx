@@ -1655,10 +1655,11 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
   return (
     <div>
       {expTrash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
       ) : (
         <>
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <span style={{ fontSize: 11, color: "#bbb" }}>この端末で消したものを{TRASH_DAYS}日間残します</span>
             <button onClick={() => setExpTrash([])} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, fontSize: 12, color: "#aaa", padding: "4px 12px", cursor: "pointer", fontFamily: "inherit" }}>すべて削除</button>
           </div>
           {expTrash.map(item => (
@@ -1687,10 +1688,11 @@ function TrashTab({ trash, setTrash, fetchAll }) {
   return (
     <div>
       {trash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
       ) : (
         <>
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <span style={{ fontSize: 11, color: "#bbb" }}>この端末で消したものを{TRASH_DAYS}日間残します</span>
             <button onClick={() => setTrash([])} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, fontSize: 12, color: "#aaa", padding: "4px 12px", cursor: "pointer", fontFamily: "inherit" }}>すべて削除</button>
           </div>
           {trash.map(item => (
@@ -1720,10 +1722,11 @@ function PostsTrashTab({ postsTrash, setPostsTrash, fetchAll }) {
   return (
     <div>
       {postsTrash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
       ) : (
         <>
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <span style={{ fontSize: 11, color: "#bbb" }}>この端末で消したものを{TRASH_DAYS}日間残します</span>
             <button onClick={() => setPostsTrash([])} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, fontSize: 12, color: "#aaa", padding: "4px 12px", cursor: "pointer", fontFamily: "inherit" }}>すべて削除</button>
           </div>
           {postsTrash.map(item => (
@@ -1915,6 +1918,10 @@ export default function App() {
     };
   }, [me, fetchAll]);
 
+  // 開いているゴミ箱が空になったら（全部復元・すべて削除）、ゴミ箱のタブも消えるので元のタブに戻る
+  const trashCount = { "task-trash": trash.length, "posts-trash": postsTrash.length, "exp-trash": expTrash.length }[tab];
+  useEffect(() => { if (trashCount === 0) setTab(TRASH_PARENT[tab]); }, [tab, trashCount]);
+
   // スワイプで移ったタブがタブ一覧の外に隠れていたら、見える位置まで動かす
   const tabBarRef = useRef(null);
   useEffect(() => {
@@ -1950,7 +1957,7 @@ export default function App() {
     <SwipeHandler tab={tab} setTab={setTab}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "0 20px" }}>
         <div style={{ padding: "28px 0 0", display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v4</span></div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v4.1</span></div>
           <button onClick={handleLogout} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 20, fontSize: 11, color: "#aaa", padding: "3px 10px", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontFamily: "inherit" }}>
             <div style={{ width: 16, height: 16, borderRadius: "50%", background: me === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 700, color: "#555" }}>{me[0]}</div>
             {me}
@@ -1967,7 +1974,7 @@ export default function App() {
             ["exp-trash","🗑️",expTrash.length,"#a8d5ba"],
             ["stocks","ストック",stocks.filter(s => s.quantity <= s.min_quantity).length,"#c3b1e1"],
             ["requests","要望",0,"#f9d89c"],
-          ];
+          ].filter(([v, , count]) => !TRASH_PARENT[v] || count > 0); // ゴミ箱は、消したものがあるときだけ出す
           return (
             <div style={{ marginTop: 12, marginBottom: 20 }}>
               <div ref={tabBarRef} data-noswipe style={{ display: "flex", gap: 5, overflowX: "auto", paddingTop: 3, paddingBottom: 2 }}>
