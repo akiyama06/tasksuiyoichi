@@ -7,25 +7,151 @@ const CAT_KEY = "tasksuiyoichi-categories";
 const ME_KEY = "tasksuiyoichi-me";
 
 async function sbFetch(path, options = {}) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1${path}`, {
-    ...options,
-    headers: {
-      "apikey": SUPABASE_KEY,
-      "Authorization": `Bearer ${SUPABASE_KEY}`,
-      "Content-Type": "application/json",
-      "Prefer": options.prefer || "return=representation",
-      ...(options.headers || {})
-    }
-  });
-  if (!res.ok) { const err = await res.text(); throw new Error(err); }
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}/rest/v1${path}`, {
+      ...options,
+      headers: {
+        "apikey": SUPABASE_KEY,
+        "Authorization": `Bearer ${SUPABASE_KEY}`,
+        "Content-Type": "application/json",
+        "Prefer": options.prefer || "return=representation",
+        ...(options.headers || {})
+      }
+    });
+  } catch {
+    throw new Error("通信できませんでした。電波の状態を確認してください");
+  }
   const text = await res.text();
+  if (!res.ok) {
+    // エラー本文はJSONなので、画面には読める部分だけを出す
+    let body = null;
+    try { body = JSON.parse(text); } catch {}
+    const err = new Error(body?.message || text || `エラー ${res.status}`);
+    err.status = res.status;
+    err.code = body?.code;
+    throw err;
+  }
   return text ? JSON.parse(text) : null;
 }
+
+// 一覧の読み込み。Supabaseは1回で最大1,000件しか返さないため、最後まで分けて読む
+// （1,000件を超えると、古い支出が黙って集計から抜けてしまう）
+const PAGE_SIZE = 1000;
+async function sbFetchAll(path) {
+  const byId = new Map(); // 読み込み中に追加があって同じ行が2回来ても、二重に数えない
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const rows = (await sbFetch(`${path}&limit=${PAGE_SIZE}&offset=${offset}`)) || [];
+    rows.forEach(r => { if (!byId.has(r.id)) byId.set(r.id, r); });
+    if (rows.length < PAGE_SIZE) return [...byId.values()];
+  }
+}
+
+// 各テーブルの読み込み方（同時刻のデータでも順番がぶれないよう id も並び順に使う）
+const TABLE_PATHS = {
+  tasks: "/tasks?order=created_at.asc,id.asc",
+  posts: "/posts?order=created_at.desc,id.desc",
+  expenses: "/expenses?order=created_at.desc,id.desc",
+  requests: "/requests?order=created_at.asc,id.asc",
+  stocks: "/stocks?order=created_at.asc,id.asc",
+};
 
 const ASSIGNEES_ALL = ["はやて", "ひとみ", "ふたり"];
 const ASSIGNEES = ["はやて", "ひとみ"];
 const DEFAULT_CATS = ["家事", "買い物", "お出かけ"];
 const FOR_OPTIONS = ["はやて", "ひとみ", "ふたり"];
+
+// 「確定のEnter」と「送信のEnter」を区別する。日本語変換を確定するEnterでは送信しない
+// （Safariは変換確定の直後に isComposing=false でEnterを送ってくるので keyCode 229 も見る）
+function isSubmitEnter(e) {
+  return e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229;
+}
+
+// ゴミ箱。この端末に保存して、再読み込みしても30日間は復元できるようにする
+const TRASH_DAYS = 30;
+function useSavedTrash(name) {
+  const key = `tasksuiyoichi-trash-${name}`;
+  const [items, setItems] = useState(() => {
+    try {
+      const limit = Date.now() - TRASH_DAYS * 86400000;
+      const saved = JSON.parse(localStorage.getItem(key) || "[]");
+      return Array.isArray(saved) ? saved.filter(x => new Date(x.deletedAt).getTime() > limit) : [];
+    } catch { return []; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(items)); }
+    catch {
+      // 写真つきの投稿で容量を超えたら、写真なしで保存する（開いている間は写真つきで復元できる）
+      try { localStorage.setItem(key, JSON.stringify(items.map(x => x.image ? { ...x, image: null, imageLost: true } : x))); } catch {}
+    }
+  }, [key, items]);
+  return [items, setItems];
+}
+
+// 読んだメモ・コメントの記録。この端末に人ごとに保存する（以前は開き直すたびに未読へ戻っていた）
+function useSeen(me) {
+  const key = `tasksuiyoichi-seen-${me}`;
+  const read = () => { try { const v = JSON.parse(localStorage.getItem(key) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+  const [seen, setSeen] = useState(() => new Set(read()));
+  useEffect(() => { setSeen(new Set(read())); }, [key]);
+  const markSeen = useCallback(ids => {
+    setSeen(prev => {
+      if (ids.every(id => prev.has(id))) return prev;
+      const next = [...new Set([...prev, ...ids])].slice(-3000);
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+      return new Set(next);
+    });
+  }, [key]);
+  return [seen, markSeen];
+}
+const memoKey = (task, m) => `memo_${task.id}_${m.at}`;
+const commentKey = c => `comment_${c.id}`;
+
+// 写真を長辺1280pxまで縮小する（スマホの写真は1枚で数MBあり、そのまま保存すると一覧の読み込みが重くなる）
+const MAX_IMAGE_PX = 1280;
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+async function shrinkImage(file) {
+  const original = await readAsDataUrl(file);
+  if (file.type === "image/gif") return original; // 動くGIFは縮小すると止まってしまうのでそのまま
+  try {
+    const img = new Image();
+    await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = original; });
+    const scale = Math.min(1, MAX_IMAGE_PX / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; // 透過画像の背景が黒くならないように
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const small = canvas.toDataURL("image/jpeg", 0.82);
+    return small.length < original.length ? small : original;
+  } catch { return original; } // この端末で開けない形式はそのまま使う
+}
+
+// 表示中のエラーでアプリ全体が真っ白にならないようにする
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error) { console.error("[表示エラー]", error); }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div style={{ textAlign: "center", padding: "48px 0", color: "#888", fontSize: 13, lineHeight: 1.8 }}>
+        このタブを表示できませんでした。<br />ほかのタブはそのまま使えます。
+        <div style={{ fontSize: 11, color: "#bbb", margin: "8px 0 14px", wordBreak: "break-word" }}>{String(this.state.error?.message || this.state.error)}</div>
+        <button onClick={() => window.location.reload()} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 13, padding: "8px 16px", cursor: "pointer", fontFamily: "inherit" }}>読み込み直す</button>
+      </div>
+    );
+  }
+}
 
 function formatDate(iso) {
   const d = new Date(iso);
@@ -161,34 +287,36 @@ function UserSelect({ onSelect }) {
   );
 }
 
-function TaskItem({ task, onUpdate, onDelete, categories, me }) {
+function TaskItem({ task, onUpdate, onAddMemo, onDelete, categories, me, seen, markSeen }) {
   const [open, setOpen] = useState(false);
   const [memo, setMemo] = useState("");
   const [memoAuthor, setMemoAuthor] = useState(me);
-  const [memoRead, setMemoRead] = useState(false);
-
-  const unreadMemos = (task.memos||[]).filter(m => m.author && m.author !== me);
-  const hasUnread = unreadMemos.length > 0 && !memoRead;
+  const unreadMemoKeys = (task.memos||[]).filter(m => m.author && m.author !== me).map(m => memoKey(task, m)).filter(k => !seen.has(k));
+  const hasUnread = unreadMemoKeys.length > 0;
   const taskUnread = task.created_by && task.created_by !== me && !(task.read_by||[]).includes(me);
 
-  const toggleDone = () => onUpdate({ ...task, done: !task.done });
-  const toggleFlag = () => onUpdate({ ...task, flagged: !task.flagged });
-  const addMemo = () => {
-    if (!memo.trim()) return;
-    onUpdate({ ...task, memos: [...(task.memos||[]), { text: memo.trim(), at: new Date().toISOString(), author: memoAuthor }] });
+  const toggleDone = () => onUpdate(task.id, { done: !task.done });
+  const toggleFlag = () => onUpdate(task.id, { flagged: !task.flagged });
+  const addMemo = async () => {
+    const text = memo.trim();
+    if (!text) return;
     setMemo("");
+    const ok = await onAddMemo(task.id, { text, at: new Date().toISOString(), author: memoAuthor });
+    if (!ok) setMemo(text); // 保存できなかったら入力を戻す
   };
-  const setAssignee = a => onUpdate({ ...task, assignee: task.assignee === a ? null : a });
-  const setCategory = c => onUpdate({ ...task, category: task.category === c ? null : c });
+  const setAssignee = a => onUpdate(task.id, { assignee: task.assignee === a ? null : a });
+  const setCategory = c => onUpdate(task.id, { category: task.category === c ? null : c });
   const progress = task.done ? 100 : Math.min(90, (task.memos||[]).length * 20);
   const assigneeColor = { "はやて": "#a8c8f0", "ひとみ": "#f4a7b9", "ふたり": "#a8d5ba" };
+
+  // 開いている間に見えているメモは既読にする
+  useEffect(() => { if (open && unreadMemoKeys.length > 0) markSeen(unreadMemoKeys); }, [open, unreadMemoKeys.join()]);
 
   const handleOpen = () => {
     const next = !open;
     setOpen(next);
-    if (next) { setMemoRead(true); }
     if (next && taskUnread) {
-      onUpdate({ ...task, read_by: [...new Set([...(task.read_by||[]), me])] });
+      onUpdate(task.id, { read_by: [...new Set([...(task.read_by||[]), me])] });
     }
   };
 
@@ -199,7 +327,7 @@ function TaskItem({ task, onUpdate, onDelete, categories, me }) {
         <button onClick={toggleDone} style={{ width: 22, height: 22, borderRadius: "50%", border: `1.5px solid ${task.done ? "#aaa" : "#333"}`, background: task.done ? "#aaa" : "transparent", cursor: "pointer", flexShrink: 0, fontSize: 12, display: "flex", alignItems: "center", justifyContent: "center", color: "#fff" }}>{task.done && "✓"}</button>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <div style={{ fontSize: 14, color: task.done ? "#aaa" : "#111", textDecoration: task.done ? "line-through" : "none", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 150 }}>{task.title}</div>
+            <div style={{ fontSize: 14, color: task.done ? "#aaa" : "#111", textDecoration: task.done ? "line-through" : "none", ...(open ? { wordBreak: "break-word" } : { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 150 }) }}>{task.title}</div>
             {taskUnread && <span style={{ fontSize: 9, color: "#fff", background: "#e05", borderRadius: 10, padding: "1px 5px" }}>NEW</span>}
             {task.assignee && <span style={{ fontSize: 10, padding: "1px 7px", borderRadius: 10, background: (assigneeColor[task.assignee]||"#eee")+"66", color: "#555" }}>{task.assignee}</span>}
             {task.category && <span style={{ fontSize: 10, padding: "1px 7px", borderRadius: 10, background: "#f5f5f5", color: "#888" }}>{task.category}</span>}
@@ -245,7 +373,7 @@ function TaskItem({ task, onUpdate, onDelete, categories, me }) {
             ))}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <input value={memo} onChange={e => setMemo(e.target.value)} onKeyDown={e => e.key === "Enter" && addMemo()} placeholder="進捗メモを追加..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "6px 0", fontSize: 13, outline: "none", background: "transparent", color: "#333" }} />
+            <input value={memo} onChange={e => setMemo(e.target.value)} onKeyDown={e => isSubmitEnter(e) && addMemo()} placeholder="進捗メモを追加..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "6px 0", fontSize: 13, outline: "none", background: "transparent", color: "#333" }} />
             <button onClick={addMemo} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, color: "#333", fontWeight: 600 }}>追加</button>
           </div>
         </div>
@@ -254,7 +382,7 @@ function TaskItem({ task, onUpdate, onDelete, categories, me }) {
   );
 }
 
-function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategories, fetchAll }) {
+function TasksTab({ me, tasks, setTasks, setTrash, categories, setCategories, seen, markSeen, fetchAll }) {
   const [input, setInput] = useState("");
   const [filter, setFilter] = useState("all");
   const [catFilter, setCatFilter] = useState(null);
@@ -269,27 +397,56 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
     try {
       await sbFetch("/tasks", { method: "POST", body: JSON.stringify({ title, done: false, flagged: false, memos: [], assignee: null, category: null, created_by: me, read_by: [me] }) });
       fetchAll();
-    } catch(e) { alert("タスク追加エラー: " + e.message); }
+    } catch(e) { setInput(title); alert("タスク追加エラー（追加されていません）: " + e.message); }
   };
-  const updateTask = async u => {
-    setTasks(t => t.map(x => x.id === u.id ? u : x));
+  // 変えた項目だけを保存する（タスク全体を送ると、同時に相手が変えた項目まで古い内容で上書きしてしまう）
+  const updateTask = async (id, fields) => {
+    setTasks(t => t.map(x => x.id === id ? { ...x, ...fields } : x));
     try {
-      await sbFetch(`/tasks?id=eq.${u.id}`, { method: "PATCH", body: JSON.stringify({ title: u.title, done: u.done, flagged: u.flagged, memos: u.memos, assignee: u.assignee, category: u.category, read_by: u.read_by }), prefer: "return=minimal" });
-    } catch {}
+      await sbFetch(`/tasks?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" });
+    } catch(e) { alert("変更を保存できませんでした: " + e.message); fetchAll(); }
+  };
+  // メモは直前に最新の一覧を読んでから足す（相手が同時に書いたメモを消さないため）
+  const addMemo = async (id, memo) => {
+    try {
+      const [latest] = (await sbFetch(`/tasks?id=eq.${id}&select=memos`)) || [];
+      if (!latest) { alert("このタスクは削除されています"); fetchAll(); return false; }
+      const memos = [...(latest.memos||[]), memo];
+      await sbFetch(`/tasks?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ memos }), prefer: "return=minimal" });
+      setTasks(t => t.map(x => x.id === id ? { ...x, memos } : x));
+      return true;
+    } catch(e) { alert("メモを保存できませんでした: " + e.message); return false; }
   };
   const deleteTask = async id => {
     const task = tasks.find(t => t.id === id);
-    if (task) setTrash(tr => [{ ...task, deletedAt: new Date().toISOString() }, ...tr]);
+    if (!task) return;
+    setTrash(tr => [{ ...task, deletedAt: new Date().toISOString() }, ...tr]);
     setTasks(t => t.filter(x => x.id !== id));
-    try { await sbFetch(`/tasks?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
+    try { await sbFetch(`/tasks?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); }
+    catch(e) {
+      setTrash(tr => tr.filter(x => x.id !== id));
+      alert("削除エラー（削除されていません）: " + e.message);
+      fetchAll();
+    }
   };
+  // 相手の端末で追加したカテゴリも、タスクに付いていれば選べるようにする
+  const allCategories = [...categories];
+  tasks.forEach(t => { if (t.category && !allCategories.includes(t.category)) allCategories.push(t.category); });
   const addCategory = () => {
-    if (!newCat.trim() || categories.includes(newCat.trim())) return;
+    if (!newCat.trim() || allCategories.includes(newCat.trim())) return;
     setCategories(c => [...c, newCat.trim()]); setNewCat("");
   };
-  const deleteCategory = c => {
+  const deleteCategory = async c => {
+    const used = tasks.filter(t => t.category === c);
+    if (used.length > 0 && !window.confirm(`「${c}」が付いているタスクが${used.length}件あります。\nカテゴリを削除すると、これらは「カテゴリなし」になります（タスクは消えません）。削除しますか？`)) return;
+    if (used.length > 0) {
+      try {
+        await sbFetch(`/tasks?category=eq.${encodeURIComponent(c)}`, { method: "PATCH", body: JSON.stringify({ category: null }), prefer: "return=minimal" });
+        setTasks(t => t.map(task => task.category === c ? { ...task, category: null } : task));
+      } catch(e) { alert("カテゴリを削除できませんでした: " + e.message); return; }
+    }
     setCategories(cats => cats.filter(x => x !== c));
-    setTasks(t => t.map(task => task.category === c ? { ...task, category: null } : task));
+    if (catFilter === c) setCatFilter(null); // 消したカテゴリで絞り込んだままにしない
   };
 
   let filtered = tasks.filter(t => filter === "all" ? true : filter === "done" ? t.done : !t.done);
@@ -305,7 +462,7 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
         {flaggedCount > 0 && <span style={{ marginLeft: 8, color: "#e05" }}>🚩 {flaggedCount}件</span>}
       </div>
       <div style={{ display: "flex", gap: 10, marginBottom: 20, borderBottom: "2px solid #111", paddingBottom: 10 }}>
-        <input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === "Enter" && addTask()} placeholder="新しいタスク..." style={{ flex: 1, border: "none", outline: "none", fontSize: 14, background: "transparent", color: "#111" }} />
+        <input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => isSubmitEnter(e) && addTask()} placeholder="新しいタスク..." style={{ flex: 1, border: "none", outline: "none", fontSize: 14, background: "transparent", color: "#111" }} />
         <button onClick={addTask} style={{ background: "#111", border: "none", borderRadius: 6, color: "#fff", fontSize: 20, width: 32, height: 32, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>+</button>
       </div>
       <div style={{ display: "flex", gap: 16, marginBottom: 12, alignItems: "center" }}>
@@ -316,7 +473,7 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
       </div>
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16, alignItems: "center" }}>
         <button onClick={() => setCatFilter(null)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${catFilter === null ? "#333" : "#e0e0e0"}`, background: catFilter === null ? "#111" : "transparent", color: catFilter === null ? "#fff" : "#888", fontFamily: "inherit" }}>すべて</button>
-        {categories.map(c => (
+        {allCategories.map(c => (
           <button key={c} onClick={() => setCatFilter(catFilter === c ? null : c)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${catFilter === c ? "#333" : "#e0e0e0"}`, background: catFilter === c ? "#111" : "transparent", color: catFilter === c ? "#fff" : "#888", fontFamily: "inherit" }}>{c}</button>
         ))}
         <button onClick={() => setShowCatEditor(o => !o)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: "1px dashed #ccc", background: "transparent", color: "#aaa", fontFamily: "inherit" }}>＋編集</button>
@@ -325,7 +482,7 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
         <div style={{ background: "#fafafa", borderRadius: 12, padding: "14px 16px", marginBottom: 16, border: "1px solid #f0f0f0" }}>
           <div style={{ fontSize: 12, color: "#888", marginBottom: 10 }}>カテゴリ管理</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-            {categories.map(c => (
+            {allCategories.map(c => (
               <div key={c} style={{ display: "flex", alignItems: "center", gap: 4, background: "#fff", border: "1px solid #e0e0e0", borderRadius: 10, padding: "2px 8px 2px 10px", fontSize: 12 }}>
                 {c}
                 <button onClick={() => deleteCategory(c)} style={{ background: "none", border: "none", cursor: "pointer", color: "#ccc", fontSize: 14, padding: 0, lineHeight: 1 }}>×</button>
@@ -333,52 +490,48 @@ function TasksTab({ me, tasks, setTasks, trash, setTrash, categories, setCategor
             ))}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <input value={newCat} onChange={e => setNewCat(e.target.value)} onKeyDown={e => e.key === "Enter" && addCategory()} placeholder="新しいカテゴリ..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "5px 0", fontSize: 13, outline: "none", background: "transparent" }} />
+            <input value={newCat} onChange={e => setNewCat(e.target.value)} onKeyDown={e => isSubmitEnter(e) && addCategory()} placeholder="新しいカテゴリ..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "5px 0", fontSize: 13, outline: "none", background: "transparent" }} />
             <button onClick={addCategory} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, color: "#333", fontWeight: 600 }}>追加</button>
           </div>
         </div>
       )}
       {filtered.length === 0 && <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>{showFlagged ? "重要なタスクはありません" : filter === "done" ? "完了したタスクはありません" : "タスクがありません"}</div>}
       {filtered.map(task => (
-        <TaskItem key={task.id} task={task} onUpdate={updateTask} onDelete={deleteTask} categories={categories} me={me} />
+        <TaskItem key={task.id} task={task} onUpdate={updateTask} onAddMemo={addMemo} onDelete={deleteTask} categories={allCategories} me={me} seen={seen} markSeen={markSeen} />
       ))}
     </div>
   );
 }
 
-function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) {
+function PostsTab({ me, posts, setPosts, setPostsTrash, seen, markSeen, fetchAll }) {
   const [input, setInput] = useState("");
   const [author, setAuthor] = useState(me);
   const [commentInputs, setCommentInputs] = useState({});
   const [commentAuthors, setCommentAuthors] = useState({});
   const [openComments, setOpenComments] = useState({});
-  const [readIds, setReadIds] = useState([]);
-
-  const markRead = ids => setReadIds(prev => Array.from(new Set([...prev, ...ids])));
-
+  const isUnread = p => p.author !== me && !(p.read_by||[]).includes(me);
+  const unreadIds = posts.filter(p => !(p.read_by||[]).includes(me)).map(p => p.id).join();
   useEffect(() => {
+    if (!unreadIds) return;
     // タブを開いた瞬間に既読にするとNEWバッジが一瞬で消えて見えないため、少し待ってから既読にする（v2の挙動）
-    const timer = setTimeout(() => {
-      markRead(posts.map(p => p.id));
-      // Supabaseのread_byも更新
+    // 開いている間に届いた投稿も、同じように既読にする
+    const timer = setTimeout(async () => {
       const unread = posts.filter(p => !(p.read_by||[]).includes(me));
-      unread.forEach(async p => {
-        const read_by = [...new Set([...(p.read_by||[]), me])];
-        try { await sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by }), prefer: "return=minimal" }); } catch {}
-      });
-      if (unread.length > 0) fetchAll();
+      try {
+        await Promise.all(unread.map(p => sbFetch(`/posts?id=eq.${p.id}`, { method: "PATCH", body: JSON.stringify({ read_by: [...(p.read_by||[]), me] }), prefer: "return=minimal" })));
+        setPosts(ps => ps.map(p => (p.read_by||[]).includes(me) ? p : { ...p, read_by: [...(p.read_by||[]), me] }));
+      } catch {} // 既読の保存だけの失敗は知らせない（次に開いたときにやり直す）
     }, 1500);
     return () => clearTimeout(timer);
-  }, []);
+  }, [unreadIds, me]);
 
   const [image, setImage] = useState(null);
 
-  const handleImage = e => {
+  const handleImage = async e => {
     const file = e.target.files[0];
+    e.target.value = ""; // 取り消したあとに同じ写真を選び直せるように
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = ev => setImage(ev.target.result);
-    reader.readAsDataURL(file);
+    try { setImage(await shrinkImage(file)); } catch { alert("写真を読み込めませんでした"); }
   };
 
   const addPost = async () => {
@@ -388,49 +541,64 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
     try {
       await sbFetch("/posts", { method: "POST", body: JSON.stringify({ author, content: cnt, image: image||null, likes: {}, comments: [], created_by: author, read_by: [author] }) });
       fetchAll();
-    } catch(e) { alert("投稿エラー: " + e.message); }
+    } catch(e) { setInput(cnt); setImage(image); alert("投稿エラー（投稿されていません）: " + e.message); }
   };
 
   const deletePost = async id => {
     const post = posts.find(x => x.id === id);
-    if (post) setPostsTrash(t => [{ ...post, deletedAt: new Date().toISOString() }, ...t]);
+    if (!post) return;
+    setPostsTrash(t => [{ ...post, deletedAt: new Date().toISOString() }, ...t]);
     setPosts(prev => prev.filter(x => x.id !== id));
-    try { await sbFetch(`/posts?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
+    try { await sbFetch(`/posts?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); }
+    catch(e) {
+      setPostsTrash(t => t.filter(x => x.id !== id));
+      alert("削除エラー（削除されていません）: " + e.message);
+      fetchAll();
+    }
+  };
+
+  // いいね・コメントは直前に最新の内容を読んでから足す（相手が同時に付けた分を消さないため）
+  const patchLatest = async (postId, column, change) => {
+    const [latest] = (await sbFetch(`/posts?id=eq.${postId}&select=${column}`)) || [];
+    if (!latest) { fetchAll(); throw new Error("この投稿は削除されています"); }
+    const value = change(latest[column]);
+    await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ [column]: value }), prefer: "return=minimal" });
+    setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, [column]: value }));
   };
 
   const toggleLike = async (postId, who) => {
     const post = posts.find(p => p.id === postId);
     if (!post) return;
-    const likes = { ...post.likes, [who]: !post.likes?.[who] };
-    setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, likes }));
-    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ likes }), prefer: "return=minimal" }); } catch {}
+    const on = !post.likes?.[who];
+    setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, likes: { ...p.likes, [who]: on } }));
+    try { await patchLatest(postId, "likes", likes => ({ ...likes, [who]: on })); }
+    catch(e) { alert("いいねを保存できませんでした: " + e.message); fetchAll(); }
   };
 
   const addComment = async (postId) => {
-    const text = commentInputs[postId] || "";
+    const text = (commentInputs[postId] || "").trim();
     const ca = commentAuthors[postId] || me;
-    if (!text.trim()) return;
-    const newComment = { id: Date.now(), author: ca, text: text.trim(), at: new Date().toISOString(), read_by: [ca] };
-    const post = posts.find(p => p.id === postId);
-    if (!post) return;
-    const comments = [...(post.comments||[]), newComment];
-    setPosts(ps => ps.map(p => p.id !== postId ? p : { ...p, comments }));
+    if (!text) return;
+    const newComment = { id: Date.now(), author: ca, text, at: new Date().toISOString(), read_by: [ca] };
     setCommentInputs(c => ({ ...c, [postId]: "" }));
-    markRead([`comment_${newComment.id}`]);
-    try { await sbFetch(`/posts?id=eq.${postId}`, { method: "PATCH", body: JSON.stringify({ comments }), prefer: "return=minimal" }); } catch {}
-  };
-
-  const handleOpenComments = (postId) => {
-    const next = !openComments[postId];
-    setOpenComments(o => ({ ...o, [postId]: next }));
-    if (next) {
-      const post = posts.find(p => p.id === postId);
-      if (post) markRead((post.comments||[]).map(c => `comment_${c.id}`));
+    try { await patchLatest(postId, "comments", comments => [...(comments||[]), newComment]); markSeen([commentKey(newComment)]); }
+    catch(e) {
+      setCommentInputs(c => ({ ...c, [postId]: text }));
+      alert("コメントを保存できませんでした: " + e.message);
     }
   };
 
-  const isUnread = p => p.author !== me && !readIds.includes(p.id);
-  const hasUnreadComment = p => (p.comments||[]).some(c => c.author !== me && !readIds.includes(`comment_${c.id}`));
+  const isUnreadComment = c => c.author !== me && !seen.has(commentKey(c));
+  const hasUnreadComment = p => (p.comments||[]).some(isUnreadComment);
+  // コメント欄を閉じたとき（または別のタブへ移ったとき）に既読にする。開いている間は色で新着が分かる
+  const commentsOf = postId => (posts.find(p => p.id === postId)?.comments || []).map(commentKey);
+  const handleOpenComments = postId => {
+    if (openComments[postId]) markSeen(commentsOf(postId));
+    setOpenComments(o => ({ ...o, [postId]: !o[postId] }));
+  };
+  const markOpenRef = useRef(() => {});
+  markOpenRef.current = () => markSeen(Object.keys(openComments).filter(id => openComments[id]).flatMap(id => (posts.find(p => String(p.id) === id)?.comments || []).map(commentKey)));
+  useEffect(() => () => markOpenRef.current(), []);
   const likeCount = likes => Object.values(likes||{}).filter(Boolean).length;
 
   return (
@@ -463,15 +631,15 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
       {posts.map(p => (
         <div key={p.id} style={{ borderBottom: "1px solid #f0f0f0", padding: "16px 0", background: isUnread(p) ? "#fff8f5" : "transparent", borderLeft: isUnread(p) ? "3px solid #e05" : "3px solid transparent", paddingLeft: isUnread(p) ? 10 : 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-            <div style={{ width: 30, height: 30, borderRadius: "50%", background: p.author === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 600, color: "#555", flexShrink: 0 }}>{p.author[0]}</div>
+            <div style={{ width: 30, height: 30, borderRadius: "50%", background: p.author === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 600, color: "#555", flexShrink: 0 }}>{(p.author||"?")[0]}</div>
             <span style={{ fontSize: 13, fontWeight: 600, color: "#111" }}>{p.author}</span>
             <span style={{ fontSize: 11, color: "#bbb" }}>{formatDate(p.created_at)}</span>
             {isUnread(p) && <span style={{ fontSize: 10, color: "#fff", background: "#e05", borderRadius: 10, padding: "1px 6px" }}>NEW</span>}
             <button onClick={() => deletePost(p.id)} style={{ marginLeft: "auto", background: "none", border: "none", cursor: "pointer", color: "#ddd", fontSize: 14, padding: "0 2px" }}>×</button>
           </div>
           <div style={{ fontSize: 14, color: "#333", lineHeight: 1.7, paddingLeft: 38, marginBottom: 10 }}>
-            {p.content.split("\n").map((line, i) => (
-              <span key={i}><Linkify text={line} />{i < p.content.split("\n").length - 1 && <br />}</span>
+            {(p.content||"").split("\n").map((line, i, lines) => (
+              <span key={i}><Linkify text={line} />{i < lines.length - 1 && <br />}</span>
             ))}
             {p.image && <img src={p.image} alt="" style={{ marginTop: 8, maxWidth: "100%", borderRadius: 10, display: "block" }} />}
           </div>
@@ -490,7 +658,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
           {openComments[p.id] && (
             <div style={{ paddingLeft: 38 }}>
               {(p.comments||[]).map(c => (
-                <div key={c.id} style={{ marginBottom: 8, background: c.author !== me && !readIds.includes(`comment_${c.id}`) ? "#fff0ee" : "transparent", borderRadius: 6, padding: "3px 6px" }}>
+                <div key={c.id} style={{ marginBottom: 8, background: isUnreadComment(c) ? "#fff0ee" : "transparent", borderRadius: 6, padding: "3px 6px" }}>
                   <span style={{ fontSize: 12, fontWeight: 600, color: c.author !== me ? "#e05" : "#555", marginRight: 6 }}>{c.author}</span>
                   <span style={{ fontSize: 13, color: "#333" }}>{c.text}</span>
                   <div style={{ fontSize: 10, color: "#bbb", marginTop: 2 }}>{formatDate(c.at)}</div>
@@ -502,7 +670,7 @@ function PostsTab({ me, posts, setPosts, postsTrash, setPostsTrash, fetchAll }) 
                 ))}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                <input value={commentInputs[p.id] || ""} onChange={e => setCommentInputs(c => ({ ...c, [p.id]: e.target.value }))} onKeyDown={e => e.key === "Enter" && addComment(p.id)} placeholder="コメントを追加..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "5px 0", fontSize: 13, outline: "none", background: "transparent" }} />
+                <input value={commentInputs[p.id] || ""} onChange={e => setCommentInputs(c => ({ ...c, [p.id]: e.target.value }))} onKeyDown={e => isSubmitEnter(e) && addComment(p.id)} placeholder="コメントを追加..." style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "5px 0", fontSize: 13, outline: "none", background: "transparent" }} />
                 <button onClick={() => addComment(p.id)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, color: "#333", fontWeight: 600 }}>送信</button>
               </div>
             </div>
@@ -550,6 +718,18 @@ function calcSettlement(expenses) {
 function getMonths() {
   const now = new Date();
   return Array.from({ length: 6 }, (_, i) => monthKey(new Date(now.getFullYear(), now.getMonth() - i, 1)));
+}
+
+// 月のボタンの表示。今年以外は年も付ける（例: 26年12月）
+function monthLabel(m) {
+  return Number(m.slice(0, 4)) === new Date().getFullYear() ? `${m.slice(5)}月` : `${m.slice(2, 4)}年${m.slice(5)}月`;
+}
+
+// 家計簿で選べる月。直近6か月に加えて、支出が残っている古い月も出す
+function getViewMonths(expenses) {
+  const set = new Set(getMonths());
+  expenses.forEach(e => { const m = e.type !== "settlement" && expenseMonth(e); if (m) set.add(m); });
+  return [...set].sort().reverse();
 }
 
 function PieChart({ data, total, tagColors }) {
@@ -626,7 +806,7 @@ function TagSelector({ value, onChange, tags, tagColors, onAddTag }) {
       </div>
       {adding && (
         <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-          <input value={newTag} onChange={e => setNewTag(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()}
+          <input value={newTag} onChange={e => setNewTag(e.target.value)} onKeyDown={e => isSubmitEnter(e) && submit()}
             placeholder="新しいタグ名"
             style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "5px 0", fontSize: 12, outline: "none", background: "transparent" }}
           />
@@ -682,14 +862,14 @@ function MoneyItem({ item, onDelete, onTagChange, onMonthChange, months, onForWh
           )}
           {showMonth && months && (
             <div style={{ marginTop: 8, display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {months.map(m => (
+              {[...new Set([...months, expenseMonth(item)])].filter(Boolean).map(m => (
                 <button key={m} onClick={() => { onMonthChange(item.id, m); setShowMonth(false); }} style={{
                   fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer",
                   border: `1px solid ${expenseMonth(item)===m?"#333":"#e0e0e0"}`,
                   background: expenseMonth(item)===m?"#111":"transparent",
                   color: expenseMonth(item)===m?"#fff":"#888",
                   fontFamily: "inherit"
-                }}>{m.slice(5)}月</button>
+                }}>{monthLabel(m)}</button>
               ))}
             </div>
           )}
@@ -749,8 +929,12 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
     if (!t.trim() || tags.includes(t.trim())) return;
     setTags(prev => [...prev, t.trim()]);
   };
-  const [inputMonth, setInputMonth] = useState(MONTHS[0]);
-  const [viewMonth, setViewMonth] = useState(MONTHS[0]);
+  // 自分で選ぶまでは常に「今月」。開いたまま月をまたいでも、前の月に登録されないようにする
+  const [pickedInputMonth, setInputMonth] = useState(null);
+  const [pickedViewMonth, setViewMonth] = useState(null);
+  const inputMonth = pickedInputMonth || MONTHS[0];
+  const viewMonth = pickedViewMonth || MONTHS[0];
+  const VIEW_MONTHS = getViewMonths(expenses);
   const [kakeiboTarget, setKakeiboTarget] = useState("ふたり");
   const [showConfirm, setShowConfirm] = useState(false);
   const [cracker, setCracker] = useState(false);
@@ -784,13 +968,18 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
     }
   };
 
-  const deleteExpense = async id => {
-    const idx = expenses.findIndex(x => x.id === id);
-    if (idx === -1) return;
-    const item = expenses[idx];
-    // 削除時点で精算済みだったか（最新の精算バーより古いか）を記録しておき、復元時の扱いに使う
+  // 精算済み（最新の精算バーより古い）かどうか
+  const isSettled = id => {
     const lastBarIdx = expenses.findIndex(e => e.type === "settlement");
-    const wasSettled = lastBarIdx !== -1 && idx > lastBarIdx;
+    return lastBarIdx !== -1 && expenses.findIndex(x => x.id === id) > lastBarIdx;
+  };
+
+  const deleteExpense = async id => {
+    const item = expenses.find(x => x.id === id);
+    if (!item) return;
+    // 削除時点で精算済みだったかを記録しておき、復元時の扱いに使う
+    const wasSettled = isSettled(id);
+    if (wasSettled && !window.confirm(`「${item.title}」は精算済みです。\n削除しても、済んだ精算の金額は変わりません。削除しますか？`)) return;
     setExpTrash(t => [{ ...item, deletedAt: new Date().toISOString(), wasSettled }, ...t]);
     setExpenses(prev => prev.filter(x => x.id !== id));
     try {
@@ -803,6 +992,9 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
   };
 
   const updateExpense = async (id, fields) => {
+    // 支払った人・誰のための変更は精算額に関わるので、精算済みのときは確認する
+    if (("paid_by" in fields || "for_who" in fields) && isSettled(id)
+      && !window.confirm("この支出は精算済みです。\n変更しても、済んだ精算の金額は変わりません。変更しますか？")) return;
     setExpenses(prev => prev.map(x => x.id === id ? { ...x, ...fields } : x));
     try {
       await sbFetch(`/expenses?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" });
@@ -817,7 +1009,7 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
     try {
       // 精算バーを入れる直前に最新データで計算し直す。
       // 相手がちょうど追加した支出が画面に未反映のまま「精算済み」扱いになるのを防ぐ
-      const latest = (await sbFetch("/expenses?order=created_at.desc")) || [];
+      const latest = await sbFetchAll(TABLE_PATHS.expenses);
       const items = unsettledItems(latest);
       const s = calcSettlement(items);
       const latestTotal = items.reduce((sum, e) => sum + amountOf(e), 0);
@@ -831,6 +1023,21 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
       setTimeout(() => setCracker(false), 100);
       fetchAll();
     } catch(e) { alert("精算エラー（精算されていません）: " + e.message); }
+  };
+
+  // 間違えて精算したときの取り消し。消すのは精算バーだけで、支出は1件も消えない（未精算に戻る）
+  const undoSettle = async bar => {
+    if (!window.confirm(`${formatDateShort(bar.created_at)}の精算を取り消しますか？\nこの精算に含まれていた支出が、未精算に戻ります（支出は消えません）。`)) return;
+    try {
+      const latest = await sbFetchAll(TABLE_PATHS.expenses);
+      if (latest.find(e => e.type === "settlement")?.id !== bar.id) {
+        setExpenses(latest);
+        alert("精算の状況が更新されていました。最新の履歴を確認してください。");
+        return;
+      }
+      await sbFetch(`/expenses?id=eq.${bar.id}`, { method: "DELETE", prefer: "return=minimal" });
+      fetchAll();
+    } catch(e) { alert("取り消しエラー（精算はそのままです）: " + e.message); }
   };
 
   // 家計簿で数える額。「ふたり」表示は全額、個人表示はその人の負担分（精算と同じ shareOf で計算）
@@ -878,7 +1085,7 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
               <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>対象月</div>
               <div data-noswipe style={{ display: "flex", gap: 6, overflowX: "auto" }}>
                 {MONTHS.map(m => (
-                  <button key={m} onClick={() => setInputMonth(m)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${inputMonth===m?"#333":"#e0e0e0"}`, background: inputMonth===m?"#111":"transparent", color: inputMonth===m?"#fff":"#888", fontFamily: "inherit", flexShrink: 0 }}>{m.slice(5)}月</button>
+                  <button key={m} onClick={() => setInputMonth(m)} style={{ fontSize: 11, padding: "3px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${inputMonth===m?"#333":"#e0e0e0"}`, background: inputMonth===m?"#111":"transparent", color: inputMonth===m?"#fff":"#888", fontFamily: "inherit", flexShrink: 0 }}>{monthLabel(m)}</button>
                 ))}
               </div>
             </div>
@@ -903,7 +1110,7 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
               <TagSelector value={tag} onChange={setTag} tags={allTags} tagColors={tagColors} onAddTag={addNewTag} />
             </div>
             <input value={title} onChange={e => setTitle(e.target.value)} placeholder="品名"
-              onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); amtRef.current?.focus(); } }}
+              onKeyDown={e => { if (isSubmitEnter(e)) { e.preventDefault(); amtRef.current?.focus(); } }}
               style={{ width: "100%", border: "none", borderBottom: "1px solid #e0e0e0", padding: "8px 0", fontSize: 14, outline: "none", background: "transparent", marginBottom: 10, boxSizing: "border-box" }}
             />
             <div style={{ display: "flex", gap: 8 }}>
@@ -913,7 +1120,7 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
                   onChange={e => setAmount(composingRef.current ? e.target.value : formatAmountInput(e.target.value))}
                   onCompositionStart={() => { composingRef.current = true; }}
                   onCompositionEnd={e => { composingRef.current = false; setAmount(formatAmountInput(e.currentTarget.value)); }}
-                  onKeyDown={e => e.key==="Enter" && !e.nativeEvent.isComposing && addExpense()}
+                  onKeyDown={e => isSubmitEnter(e) && addExpense()}
                   placeholder="金額" type="text" inputMode="numeric" autoComplete="off"
                   style={{ flex: 1, border: "none", padding: "8px 0", fontSize: 14, outline: "none", background: "transparent" }}
                 />
@@ -975,13 +1182,15 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
           {expenses.some(e => e.type === "settlement") && (
             <div style={{ marginTop: 8 }}>
               <div style={{ fontSize: 12, color: "#aaa", marginBottom: 8 }}>精算履歴</div>
-              {expenses.filter(e => e.type === "settlement").map(item => (
+              {expenses.filter(e => e.type === "settlement").map((item, i) => (
                 <div key={item.id} style={{ margin: "8px 0", display: "flex", alignItems: "center", gap: 10 }}>
                   <div style={{ flex: 1, height: 1, background: "linear-gradient(90deg,#a8d5ba,#a8c8f0)" }} />
                   <div style={{ background: "linear-gradient(135deg,#e8f5e9,#e3f2fd)", border: "1px solid #c8e6c9", borderRadius: 20, padding: "5px 14px", fontSize: 11, color: "#555", whiteSpace: "nowrap", flexShrink: 0 }}>
                     {(item.settle_amount||0)===0 ? `✓ 精算済み · ${formatDateShort(item.created_at)}` : `✓ ${item.settler}→${item.receiver} ${fmt(item.settle_amount||0)} · ${formatDateShort(item.created_at)}`}
                   </div>
-                  <div style={{ flex: 1, height: 1, background: "linear-gradient(90deg,#a8c8f0,#a8d5ba)" }} />
+                  {i === 0
+                    ? <button onClick={() => undoSettle(item)} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, fontSize: 11, color: "#999", padding: "3px 8px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>取り消す</button>
+                    : <div style={{ flex: 1, height: 1, background: "linear-gradient(90deg,#a8c8f0,#a8d5ba)" }} />}
                 </div>
               ))}
             </div>
@@ -992,8 +1201,8 @@ function MoneyTab({ me, expenses, setExpenses, setExpTrash, fetchAll }) {
       {mtab === "kakeibo" && (
         <>
           <div data-noswipe style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto" }}>
-            {MONTHS.map(m => (
-              <button key={m} onClick={() => setViewMonth(m)} style={{ border: "none", cursor: "pointer", fontFamily: "inherit", fontSize: 12, padding: "4px 12px", borderRadius: 20, flexShrink: 0, background: viewMonth===m?"#111":"#f0f0f0", color: viewMonth===m?"#fff":"#666", fontWeight: viewMonth===m?600:400 }}>{m.slice(5)}月</button>
+            {VIEW_MONTHS.map(m => (
+              <button key={m} onClick={() => setViewMonth(m)} style={{ border: "none", cursor: "pointer", fontFamily: "inherit", fontSize: 12, padding: "4px 12px", borderRadius: 20, flexShrink: 0, background: viewMonth===m?"#111":"#f0f0f0", color: viewMonth===m?"#fff":"#666", fontWeight: viewMonth===m?600:400 }}>{monthLabel(m)}</button>
             ))}
           </div>
           <div style={{ display: "flex", gap: 6, marginBottom: 16 }}>
@@ -1039,16 +1248,16 @@ function RequestSection({ section, items, onAdd, onDelete, onEdit }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
 
-  const submit = () => {
+  const submit = async () => {
     const t = input.trim();
     if (!t) return;
-    onAdd(section.key, t);
     setInput("");
+    if (!(await onAdd(section.key, t))) setInput(t); // 保存できなかったら入力を戻す
   };
 
   const saveEdit = () => {
     const t = editText.trim();
-    if (t && editingId !== null) onEdit(editingId, t);
+    if (t && editingId !== null && items.find(x => x.id === editingId)?.content !== t) onEdit(editingId, t);
     setEditingId(null);
   };
 
@@ -1068,7 +1277,7 @@ function RequestSection({ section, items, onAdd, onDelete, onEdit }) {
               autoFocus
               value={editText}
               onChange={e => setEditText(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && saveEdit()}
+              onKeyDown={e => isSubmitEnter(e) && saveEdit()}
               onBlur={saveEdit}
               style={{ flex: 1, border: "none", borderBottom: "1px solid #ccc", padding: "2px 0", fontSize: 14, outline: "none", background: "transparent", color: "#111", fontFamily: "inherit" }}
             />
@@ -1085,7 +1294,7 @@ function RequestSection({ section, items, onAdd, onDelete, onEdit }) {
         <input
           value={input}
           onChange={e => setInput(e.target.value)}
-          onKeyDown={e => e.key === "Enter" && submit()}
+          onKeyDown={e => isSubmitEnter(e) && submit()}
           placeholder={section.placeholder}
           style={{ flex: 1, border: "none", borderBottom: "1px solid #e0e0e0", padding: "6px 0", fontSize: 14, outline: "none", background: "transparent", color: "#111", fontFamily: "inherit" }}
         />
@@ -1100,17 +1309,22 @@ function RequestsTab({ requests, setRequests, fetchAll }) {
     try {
       await sbFetch("/requests", { method: "POST", body: JSON.stringify({ section, content }) });
       fetchAll();
-    } catch (e) { alert("要望の追加エラー: " + e.message); }
+      return true;
+    } catch (e) { alert("要望の追加エラー（追加されていません）: " + e.message); return false; }
   };
 
   const del = async id => {
+    const item = requests.find(x => x.id === id);
+    if (!item || !window.confirm(`「${item.content}」を削除しますか？\n（要望にはゴミ箱がないため、元に戻せません）`)) return;
     setRequests(prev => prev.filter(x => x.id !== id));
-    try { await sbFetch(`/requests?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); } catch {}
+    try { await sbFetch(`/requests?id=eq.${id}`, { method: "DELETE", prefer: "return=minimal" }); }
+    catch (e) { alert("削除エラー（削除されていません）: " + e.message); fetchAll(); }
   };
 
   const edit = async (id, content) => {
     setRequests(prev => prev.map(x => x.id === id ? { ...x, content } : x));
-    try { await sbFetch(`/requests?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ content }), prefer: "return=minimal" }); } catch {}
+    try { await sbFetch(`/requests?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ content }), prefer: "return=minimal" }); }
+    catch (e) { alert("変更を保存できませんでした: " + e.message); fetchAll(); }
   };
 
   return (
@@ -1119,6 +1333,300 @@ function RequestsTab({ requests, setRequests, fetchAll }) {
       {REQUEST_SECTIONS.map(s => (
         <RequestSection key={s.key} section={s} items={requests.filter(r => r.section === s.key)} onAdd={add} onDelete={del} onEdit={edit} />
       ))}
+    </div>
+  );
+}
+
+// ---- ストック（日用品などの残りの数） ----
+const STOCK_UNITS = ["個", "ロール", "箱", "本", "袋", "パック", "枚"];
+const STOCK_PRESETS = [
+  ["トイレットペーパー", "ロール"], ["ティッシュ", "箱"], ["キッチンペーパー", "ロール"], ["洗濯洗剤", "個"],
+  ["食器用洗剤", "本"], ["シャンプー", "本"], ["ハンドソープ", "本"], ["歯みがき粉", "本"],
+  ["ゴミ袋", "枚"], ["ラップ", "本"], ["水", "本"], ["お米", "袋"],
+];
+const MAX_STOCK = 9999;
+const clampStock = n => Math.min(MAX_STOCK, Math.max(0, n));
+const buyTitle = name => `${name}を買う`;
+
+// 残りの数を保存する。
+// ・±ボタン(delta): 「自分が見ていた数のままなら更新」という条件をつけて保存し、違っていたら最新の数から計算し直す
+//   → 2人が同時に1つずつ減らしても、ちゃんと2つ減る
+// ・数字の直接入力(fixed): 数え直した結果なので、そのまま上書きする
+async function saveStockQuantity(id, { delta, fixed }, known, me) {
+  let current = known;
+  for (let i = 0; i < 5; i++) {
+    const body = { quantity: clampStock((fixed ?? current) + delta), updated_by: me, updated_at: new Date().toISOString() };
+    const cond = fixed == null ? `&quantity=eq.${current}` : "";
+    // keepalive: 押してすぐアプリを閉じても保存が届くように
+    const rows = await sbFetch(`/stocks?id=eq.${id}${cond}`, { method: "PATCH", body: JSON.stringify(body), keepalive: true });
+    if (rows && rows.length) return rows[0];
+    const [latest] = (await sbFetch(`/stocks?id=eq.${id}&select=quantity`)) || [];
+    if (!latest) throw new Error("この品は削除されています");
+    current = latest.quantity;
+  }
+  throw new Error("ほかの操作と重なりました。もう一度お試しください");
+}
+
+const chipStyle = on => ({ fontSize: 12, padding: "5px 12px", borderRadius: 12, cursor: "pointer", border: `1px solid ${on ? "#333" : "#e0e0e0"}`, background: on ? "#111" : "transparent", color: on ? "#fff" : "#888", fontFamily: "inherit" });
+
+// 「− 数字 ＋」。数字をタップすると直接入力できる
+function Stepper({ label, value, unit, low, onStep, onSet }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState("");
+  const cancelled = useRef(false);
+  const commit = () => {
+    setEditing(false);
+    const s = normalizeAmountText(text);
+    if (cancelled.current || !s) return;
+    if (!/^\d+$/.test(s) || Number(s) > MAX_STOCK) { alert(`0〜${MAX_STOCK}の数字で入力してください`); return; }
+    if (Number(s) !== value) onSet(Number(s));
+  };
+  const btn = disabled => ({ width: 40, height: 40, borderRadius: "50%", border: "1px solid #ddd", background: "#fff", color: disabled ? "#ddd" : "#333", fontSize: 20, lineHeight: 1, padding: 0, cursor: disabled ? "default" : "pointer", fontFamily: "inherit", flexShrink: 0, touchAction: "manipulation" });
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+      <button aria-label={`${label}を1減らす`} disabled={value <= 0} onClick={() => onStep(-1)} style={btn(value <= 0)}>−</button>
+      {editing ? (
+        <input autoFocus value={text} inputMode="numeric" autoComplete="off" aria-label={`${label}の数`}
+          onFocus={ev => ev.target.select()}
+          onChange={ev => setText(ev.target.value)}
+          onKeyDown={ev => { if (isSubmitEnter(ev)) ev.currentTarget.blur(); if (ev.key === "Escape") { cancelled.current = true; ev.currentTarget.blur(); } }}
+          onBlur={commit}
+          style={{ width: 54, height: 40, boxSizing: "border-box", border: "1px solid #333", borderRadius: 8, textAlign: "center", fontSize: 18, fontWeight: 700, outline: "none", fontFamily: "inherit", padding: 0 }}
+        />
+      ) : (
+        <button aria-label={`${label}の数を入力`} onClick={() => { cancelled.current = false; setText(String(value)); setEditing(true); }}
+          style={{ width: 54, height: 40, border: "none", background: "none", cursor: "pointer", fontFamily: "inherit", padding: 0, color: low ? "#e05" : "#111" }}>
+          <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.1 }}>{value}</div>
+          <div style={{ fontSize: 10, color: "#aaa", whiteSpace: "nowrap" }}>{unit}</div>
+        </button>
+      )}
+      <button aria-label={`${label}を1増やす`} disabled={value >= MAX_STOCK} onClick={() => onStep(1)} style={btn(value >= MAX_STOCK)}>＋</button>
+    </div>
+  );
+}
+
+function UnitPicker({ value, onChange }) {
+  const units = STOCK_UNITS.includes(value) ? STOCK_UNITS : [...STOCK_UNITS, value];
+  return (
+    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      {units.map(u => <button key={u} onClick={() => onChange(u)} style={chipStyle(value === u)}>{u}</button>)}
+    </div>
+  );
+}
+
+// 品の追加・編集で共通の入力欄（品名・単位・買い足しの目安）
+function StockFields({ form, setForm, onEnter }) {
+  const label = { fontSize: 11, color: "#aaa", marginBottom: 6 };
+  return (
+    <>
+      <input value={form.name} onChange={ev => setForm(f => ({ ...f, name: ev.target.value }))} onKeyDown={ev => isSubmitEnter(ev) && onEnter()} placeholder="品名（例：トイレットペーパー）" maxLength={60}
+        style={{ width: "100%", boxSizing: "border-box", border: "none", borderBottom: "1px solid #e0e0e0", padding: "8px 0", fontSize: 14, outline: "none", background: "transparent", marginBottom: 14, fontFamily: "inherit" }} />
+      <div style={label}>数え方</div>
+      <div style={{ marginBottom: 14 }}><UnitPicker value={form.unit} onChange={unit => setForm(f => ({ ...f, unit }))} /></div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+        <div style={{ fontSize: 12, color: "#888" }}>この数以下で「買い足し」</div>
+        <Stepper label="買い足しの目安" value={form.min} unit={form.unit} onStep={d => setForm(f => ({ ...f, min: clampStock(f.min + d) }))} onSet={min => setForm(f => ({ ...f, min }))} />
+      </div>
+    </>
+  );
+}
+
+function StockItem({ item, quantity, onStep, onSet, onSave, onDelete }) {
+  const [form, setForm] = useState(null); // 編集中の内容（閉じているときは null）
+  const low = quantity <= item.min_quantity;
+  const toggle = () => setForm(f => f ? null : { name: item.name, unit: item.unit, min: item.min_quantity });
+  const save = async () => { if (await onSave(item, form)) setForm(null); };
+  return (
+    <div style={{ borderBottom: "1px solid #f0f0f0" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 0" }}>
+        <button onClick={toggle} aria-expanded={!!form} style={{ flex: 1, minWidth: 0, textAlign: "left", background: "none", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit" }}>
+          <div style={{ fontSize: 14, color: "#111", wordBreak: "break-word", lineHeight: 1.4 }}>{item.name}</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3, height: 16, whiteSpace: "nowrap", overflow: "hidden" }}>
+            {low && <span style={{ fontSize: 10, color: "#fff", background: "#e05", borderRadius: 8, padding: "1px 7px", flexShrink: 0 }}>{quantity === 0 ? "なし" : "買い足し"}</span>}
+            <span style={{ fontSize: 10, color: "#bbb", overflow: "hidden", textOverflow: "ellipsis" }}>{formatDateShort(item.updated_at || item.created_at)} {item.updated_by || ""}</span>
+          </div>
+        </button>
+        <Stepper label={item.name} value={quantity} unit={item.unit} low={low} onStep={onStep} onSet={onSet} />
+      </div>
+      {form && (
+        <div style={{ background: "#fafafa", borderRadius: 12, border: "1px solid #f0f0f0", padding: "8px 14px 14px", marginBottom: 12 }}>
+          <StockFields form={form} setForm={setForm} onEnter={save} />
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button onClick={() => onDelete(item)} style={{ background: "none", border: "none", color: "#e05", fontSize: 12, padding: "8px 0", cursor: "pointer", fontFamily: "inherit", marginRight: "auto" }}>この品を削除</button>
+            <button onClick={toggle} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 8, color: "#888", fontSize: 13, padding: "8px 14px", cursor: "pointer", fontFamily: "inherit" }}>閉じる</button>
+            <button onClick={save} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 13, padding: "8px 16px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>保存</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const EMPTY_STOCK = { name: "", unit: "個", min: 1, quantity: 1 };
+
+function StockTab({ me, stocks, setStocks, ready, tasks, fetchStocks, fetchTasks }) {
+  const [draft, setDraft] = useState({});       // 保存待ちの間に表示する数 { id: 数 }
+  const work = useRef({});                      // 品ごとの保存待ちの変更
+  const stocksRef = useRef(stocks);
+  stocksRef.current = stocks;
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState(EMPTY_STOCK);
+  const [lowIds, setLowIds] = useState(null);   // 「買い足し」表示にしたときの品の一覧（null は「すべて」表示）
+  const busyRef = useRef(false);
+
+  const quantityOf = s => draft[s.id] ?? s.quantity;
+  const isLow = s => quantityOf(s) <= s.min_quantity;
+  const show = (id, n) => setDraft(d => ({ ...d, [id]: n }));
+  const unshow = id => setDraft(d => { const { [id]: _, ...rest } = d; return rest; });
+
+  // ためておいた変更を保存する
+  const flush = async id => {
+    const w = work.current[id];
+    if (!w || w.busy) return; // 保存中に押された分は、終わってから続けて保存する
+    clearTimeout(w.timer);
+    const change = { delta: w.delta, fixed: w.fixed };
+    w.delta = 0; w.fixed = null; w.busy = true;
+    try {
+      const known = stocksRef.current.find(x => x.id === id)?.quantity ?? 0;
+      const row = await saveStockQuantity(id, change, known, me);
+      stocksRef.current = stocksRef.current.map(x => x.id === id ? row : x);
+      setStocks(prev => prev.map(x => x.id === id ? row : x));
+      w.busy = false;
+      if (w.delta !== 0 || w.fixed != null) {
+        w.shown = clampStock((w.fixed ?? row.quantity) + w.delta);
+        show(id, w.shown);
+        flush(id);
+      } else {
+        delete work.current[id];
+        unshow(id);
+        fetchStocks();
+      }
+    } catch(e) {
+      delete work.current[id];
+      unshow(id);
+      alert("数を保存できませんでした: " + e.message);
+      fetchStocks();
+    }
+  };
+
+  const change = (s, apply, wait) => {
+    const w = work.current[s.id] || (work.current[s.id] = { delta: 0, fixed: null, shown: s.quantity, busy: false });
+    apply(w);
+    show(s.id, w.shown);
+    clearTimeout(w.timer);
+    w.timer = setTimeout(() => flush(s.id), wait);
+  };
+  // 続けて押した分はまとめて1回で保存する
+  const step = (s, d) => change(s, w => { const next = clampStock(w.shown + d); w.delta += next - w.shown; w.shown = next; }, 600);
+  const setTo = (s, n) => change(s, w => { w.fixed = n; w.delta = 0; w.shown = n; }, 0);
+
+  // タブを移ったり、アプリを閉じたりするときは待たずに保存する
+  const flushAll = useRef(() => {});
+  flushAll.current = () => Object.keys(work.current).forEach(id => flush(Number(id)));
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === "hidden") flushAll.current(); };
+    document.addEventListener("visibilitychange", onHide);
+    return () => { document.removeEventListener("visibilitychange", onHide); flushAll.current(); };
+  }, []);
+
+  const sameName = (name, exceptId) => stocks.find(s => s.id !== exceptId && s.name.normalize("NFKC").trim() === name.normalize("NFKC").trim());
+
+  const addStock = async () => {
+    if (busyRef.current) return;
+    const name = form.name.trim();
+    if (!name) { alert("品名を入力してください"); return; }
+    if (sameName(name)) { alert(`「${name}」はもう登録されています。一覧の数を変えてください。`); return; }
+    busyRef.current = true;
+    try {
+      await sbFetch("/stocks", { method: "POST", body: JSON.stringify({ name, quantity: form.quantity, unit: form.unit, min_quantity: form.min, updated_by: me }) });
+      setForm(EMPTY_STOCK);
+      await fetchStocks();
+    } catch(e) { alert("追加エラー（追加されていません）: " + e.message); }
+    finally { busyRef.current = false; }
+  };
+
+  const saveStock = async (item, f) => {
+    const name = f.name.trim();
+    if (!name) { alert("品名を入力してください"); return false; }
+    if (sameName(name, item.id)) { alert(`「${name}」はもう登録されています。`); return false; }
+    try {
+      const fields = { name, unit: f.unit, min_quantity: f.min };
+      await sbFetch(`/stocks?id=eq.${item.id}`, { method: "PATCH", body: JSON.stringify(fields), prefer: "return=minimal" });
+      setStocks(prev => prev.map(x => x.id === item.id ? { ...x, ...fields } : x));
+      return true;
+    } catch(e) { alert("変更を保存できませんでした: " + e.message); return false; }
+  };
+
+  const deleteStock = async item => {
+    if (!window.confirm(`「${item.name}」をストックから削除しますか？`)) return;
+    if (work.current[item.id]) { clearTimeout(work.current[item.id].timer); delete work.current[item.id]; }
+    setStocks(prev => prev.filter(x => x.id !== item.id));
+    try { await sbFetch(`/stocks?id=eq.${item.id}`, { method: "DELETE", prefer: "return=minimal" }); }
+    catch(e) { alert("削除エラー（削除されていません）: " + e.message); fetchStocks(); }
+  };
+
+  if (!ready) return (
+    <div style={{ textAlign: "center", padding: "40px 10px", color: "#888", fontSize: 13, lineHeight: 1.9 }}>
+      ストック用のテーブルがまだありません。<br />Supabaseの「SQL Editor」で、stocks テーブルを作るSQLを1回だけ実行してください。
+      <div style={{ marginTop: 16 }}><button onClick={() => fetchStocks()} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 13, padding: "8px 16px", cursor: "pointer", fontFamily: "inherit" }}>もう一度確認する</button></div>
+    </div>
+  );
+
+  const lowItems = stocks.filter(isLow);
+  // 買い足し表示中に数を増やしても、押している行が急に消えないよう、切り替えた時点の品は残しておく
+  const visible = lowIds ? stocks.filter(s => lowIds.includes(s.id) || isLow(s)) : stocks;
+  const presets = STOCK_PRESETS.filter(([name]) => !sameName(name));
+  const showForm = adding || stocks.length === 0;
+  const openTitles = new Set(tasks.filter(t => !t.done).map(t => t.title));
+  const toBuy = lowItems.filter(s => !openTitles.has(buyTitle(s.name)));
+
+  const addBuyTasks = async () => {
+    if (busyRef.current || toBuy.length === 0) return;
+    busyRef.current = true;
+    try {
+      await sbFetch("/tasks", { method: "POST", body: JSON.stringify(toBuy.map(s => ({ title: buyTitle(s.name), done: false, flagged: false, memos: [], assignee: null, category: "買い物", created_by: me, read_by: [me] }))) });
+      await fetchTasks();
+    } catch(e) { alert("タスク追加エラー（追加されていません）: " + e.message); }
+    finally { busyRef.current = false; }
+  };
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 14 }}>
+        <button onClick={() => setLowIds(null)} style={chipStyle(!lowIds)}>すべて {stocks.length}</button>
+        <button onClick={() => setLowIds(lowItems.map(s => s.id))} style={chipStyle(!!lowIds)}>買い足し {lowItems.length}</button>
+        {stocks.length > 0 && <button onClick={() => setAdding(a => !a)} style={{ marginLeft: "auto", background: adding ? "none" : "#111", border: `1px solid ${adding ? "#e0e0e0" : "#111"}`, borderRadius: 8, color: adding ? "#888" : "#fff", fontSize: 13, padding: "7px 14px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>{adding ? "閉じる" : "＋ 品を追加"}</button>}
+      </div>
+
+      {showForm && (
+        <div style={{ background: "#fafafa", borderRadius: 14, padding: "14px 16px", marginBottom: 16, border: "1px solid #f0f0f0" }}>
+          {presets.length > 0 && (
+            <>
+              <div style={{ fontSize: 11, color: "#aaa", marginBottom: 6 }}>よくある品（タップで入力）</div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                {presets.map(([name, unit]) => <button key={name} onClick={() => setForm(f => ({ ...f, name, unit }))} style={chipStyle(form.name === name)}>{name}</button>)}
+              </div>
+            </>
+          )}
+          <StockFields form={form} setForm={setForm} onEnter={addStock} />
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+            <div style={{ fontSize: 13, color: "#111", fontWeight: 600 }}>いまの残り</div>
+            <Stepper label="いまの残り" value={form.quantity} unit={form.unit} onStep={d => setForm(f => ({ ...f, quantity: clampStock(f.quantity + d) }))} onSet={quantity => setForm(f => ({ ...f, quantity }))} />
+          </div>
+          <button onClick={addStock} style={{ width: "100%", background: "#111", border: "none", borderRadius: 10, color: "#fff", fontSize: 14, padding: "11px", cursor: "pointer", fontFamily: "inherit", fontWeight: 600 }}>ストックに追加</button>
+        </div>
+      )}
+
+      {lowIds && lowItems.length > 0 && (
+        <button onClick={addBuyTasks} disabled={toBuy.length === 0} style={{ width: "100%", background: toBuy.length ? "#fff" : "#fafafa", border: "1px solid #e0e0e0", borderRadius: 10, color: toBuy.length ? "#333" : "#aaa", fontSize: 13, padding: "10px", marginBottom: 6, cursor: toBuy.length ? "pointer" : "default", fontFamily: "inherit" }}>
+          {toBuy.length ? `🛒 ${toBuy.length}品を「買い物」タスクに追加` : "✓ 買い物タスクに入っています"}
+        </button>
+      )}
+
+      {visible.length === 0
+        ? <div style={{ textAlign: "center", padding: "36px 0", color: "#ccc", fontSize: 13 }}>{lowIds ? "買い足しが必要な品はありません 🎉" : "まだ登録がありません"}</div>
+        : visible.map(s => <StockItem key={s.id} item={s} quantity={quantityOf(s)} onStep={d => step(s, d)} onSet={n => setTo(s, n)} onSave={saveStock} onDelete={deleteStock} />)}
+      {visible.length > 0 && <div style={{ fontSize: 11, color: "#bbb", textAlign: "center", marginTop: 12 }}>数字をタップで直接入力、品名をタップで編集できます</div>}
     </div>
   );
 }
@@ -1147,7 +1655,7 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
   return (
     <div>
       {expTrash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
       ) : (
         <>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
@@ -1168,19 +1676,18 @@ function ExpTrashTab({ expTrash, setExpTrash, setExpenses, fetchAll }) {
   );
 }
 
-function TrashTab({ trash, setTrash, setTasks, fetchAll }) {
+function TrashTab({ trash, setTrash, fetchAll }) {
   const restoreTask = async item => {
-    const { deletedAt, ...task } = item;
-    setTrash(t => t.filter(x => x.id !== item.id));
     try {
-      await sbFetch("/tasks", { method: "POST", body: JSON.stringify({ title: task.title, done: task.done, flagged: task.flagged||false, memos: task.memos||[], assignee: task.assignee, category: task.category, created_by: task.created_by, read_by: task.read_by||[] }) });
+      await sbFetch("/tasks", { method: "POST", body: JSON.stringify({ title: item.title, done: item.done, flagged: item.flagged||false, memos: item.memos||[], assignee: item.assignee, category: item.category, created_by: item.created_by, read_by: item.read_by||[] }) });
+      setTrash(t => t.filter(x => x.id !== item.id)); // 保存できてからゴミ箱から消す
       fetchAll();
-    } catch {}
+    } catch(e) { alert("復元エラー（復元されていません）: " + e.message); }
   };
   return (
     <div>
       {trash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
       ) : (
         <>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
@@ -1213,7 +1720,7 @@ function PostsTrashTab({ postsTrash, setPostsTrash, fetchAll }) {
   return (
     <div>
       {postsTrash.length === 0 ? (
-        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です</div>
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#ccc", fontSize: 13 }}>ゴミ箱は空です<div style={{ fontSize: 11, marginTop: 6 }}>この端末で消したものを{TRASH_DAYS}日間ここに残します</div></div>
       ) : (
         <>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
@@ -1224,7 +1731,7 @@ function PostsTrashTab({ postsTrash, setPostsTrash, fetchAll }) {
               <div style={{ width: 30, height: 30, borderRadius: "50%", background: item.author === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 600, color: "#555", flexShrink: 0 }}>{(item.author||"?")[0]}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 14, color: "#aaa", textDecoration: "line-through", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{item.content || (item.image ? "（写真）" : "")}</div>
-                <div style={{ fontSize: 11, color: "#ccc", marginTop: 3 }}>{item.author} · 削除: {formatDate(item.deletedAt)}</div>
+                <div style={{ fontSize: 11, color: "#ccc", marginTop: 3 }}>{item.author} · 削除: {formatDate(item.deletedAt)}{item.imageLost ? " · 写真は復元できません" : ""}</div>
               </div>
               <button onClick={() => restorePost(item)} style={{ background: "#111", border: "none", borderRadius: 8, color: "#fff", fontSize: 12, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>復元</button>
             </div>
@@ -1236,7 +1743,7 @@ function PostsTrashTab({ postsTrash, setPostsTrash, fetchAll }) {
 }
 
 
-const MAIN_TABS = ["tasks", "posts", "money", "requests"];
+const MAIN_TABS = ["tasks", "posts", "money", "stocks", "requests"];
 // ゴミ箱タブ → 所属するメインタブ（スワイプ時の位置判定用）
 const TRASH_PARENT = { "task-trash": "tasks", "posts-trash": "posts", "exp-trash": "money" };
 
@@ -1249,7 +1756,8 @@ function SwipeHandler({ tab, setTab, children }) {
     startX.current = e.touches[0].clientX;
     startY.current = e.touches[0].clientY;
     // 横スクロールする行（タブ一覧・月の選択）の上で始まった操作はスワイプとして扱わない
-    ignore.current = !!(e.target.closest && e.target.closest("[data-noswipe]"));
+    // 入力欄の中（カーソル移動など）も同じ。タブが変わると書きかけの内容が消えてしまうため
+    ignore.current = !!(e.target.closest && e.target.closest("[data-noswipe], input, textarea"));
   };
 
   const onTouchEnd = e => {
@@ -1279,38 +1787,51 @@ export default function App() {
   const [tab, setTab] = useState("tasks");
   const [tasks, setTasks] = useState([]);
   const [posts, setPosts] = useState([]);
-  const [trash, setTrash] = useState([]);
-  const [postsTrash, setPostsTrash] = useState([]);
+  const [trash, setTrash] = useSavedTrash("tasks");
+  const [postsTrash, setPostsTrash] = useSavedTrash("posts");
   const [expenses, setExpenses] = useState([]);
-  const [expTrash, setExpTrash] = useState([]);
+  const [expTrash, setExpTrash] = useSavedTrash("expenses");
+  const [seen, markSeen] = useSeen(me);
   const [requests, setRequests] = useState([]);
+  const [stocks, setStocks] = useState([]);
+  const [stocksReady, setStocksReady] = useState(true); // stocks テーブルが作成済みか
   const [loadError, setLoadError] = useState(false);
+  const [loaded, setLoaded] = useState(false); // 最初の読み込みが終わったか
   const [categories, setCategories] = useState(() => {
     try { return JSON.parse(localStorage.getItem(CAT_KEY) || JSON.stringify(DEFAULT_CATS)); } catch { return DEFAULT_CATS; }
   });
 
   useEffect(() => { localStorage.setItem(CAT_KEY, JSON.stringify(categories)); }, [categories]);
 
-  const fetchAll = useCallback(async () => {
-    if (!me) return;
+  const loadSeq = useRef({}); // テーブルごとの読み込み番号。遅れて届いた古い結果で上書きしないため
+
+  // 1つのテーブルを読み込む。成功したら true
+  const loadTable = useCallback(async name => {
+    const setters = { tasks: setTasks, posts: setPosts, expenses: setExpenses, requests: setRequests, stocks: setStocks };
+    const seq = loadSeq.current[name] = (loadSeq.current[name] || 0) + 1;
     try {
-      const [t, p, e, r] = await Promise.all([
-        sbFetch("/tasks?order=created_at.asc"),
-        sbFetch("/posts?order=created_at.desc"),
-        sbFetch("/expenses?order=created_at.desc"),
-        sbFetch("/requests?order=created_at.asc").catch(() => null)
-      ]);
-      setTasks(t || []);
-      setPosts(p || []);
-      setExpenses(e || []);
-      if (r) setRequests(r);
-      setLoadError(false);
+      const rows = await sbFetchAll(TABLE_PATHS[name]);
+      if (loadSeq.current[name] === seq) setters[name](rows);
+      if (name === "stocks") setStocksReady(true);
+      return true;
     } catch(err) {
+      // ストック用のテーブルを作る前でも、ほかのタブは今まで通り使えるようにする
+      // （404 / PGRST205 = テーブルがない、42501 = テーブルへの許可がない）
+      if (name === "stocks" && (err.status === 404 || err.code === "PGRST205" || err.code === "42501")) { setStocksReady(false); return true; }
       // 読み込み失敗時は前回のデータを残したまま、画面に注意を出す（「データが消えた」と誤解しないように）
-      console.error("[データ取得]", err);
-      setLoadError(true);
+      console.error(`[データ取得] ${name}`, err);
+      return false;
     }
-  }, [me]);
+  }, []);
+
+  // only にテーブル名の配列を渡すと、そのテーブルだけ読み直す
+  const fetchAll = useCallback(async only => {
+    if (!me) return;
+    const names = Array.isArray(only) ? only : Object.keys(TABLE_PATHS);
+    const ok = (await Promise.all(names.map(loadTable))).every(Boolean);
+    if (!ok) setLoadError(true);
+    else if (!Array.isArray(only)) { setLoadError(false); setLoaded(true); }
+  }, [me, loadTable]);
 
   useEffect(() => {
     if (!me) return;
@@ -1322,54 +1843,86 @@ export default function App() {
     let reconnectTimer;
     let heartbeatTimer;
     let ref = 1;
+    let opened = false;       // 一度でもつながったか（2回目以降は、切れていた間の変更を読み直す）
+    let waitingReply = false; // 生存確認の返事待ち
     let disposed = false; // 後始末後は再接続しない（ユーザー切替のたびに古い接続が増え続けるのを防ぐ）
+    const changeTimers = {};
+
+    // 変更のあったテーブルだけを読み直す。続けて届いた通知は1回にまとめる
+    const onTableChanged = table => {
+      clearTimeout(changeTimers[table]);
+      changeTimers[table] = setTimeout(() => fetchAll([table]), 150);
+    };
 
     const connect = () => {
       if (disposed) return;
-      ws = new WebSocket(REALTIME_URL);
+      const sock = ws = new WebSocket(REALTIME_URL);
 
-      ws.onopen = () => {
-        // Subscribe to all 3 tables
-        ["tasks", "posts", "expenses", "requests"].forEach(table => {
-          ws.send(JSON.stringify({
+      sock.onopen = () => {
+        Object.keys(TABLE_PATHS).forEach(table => {
+          sock.send(JSON.stringify({
             topic: `realtime:public:${table}`,
             event: "phx_join",
             payload: { config: { broadcast: { self: false }, presence: { key: "" }, postgres_changes: [{ event: "*", schema: "public", table }] } },
             ref: String(ref++)
           }));
         });
-        // Heartbeat every 20s
+        if (opened) fetchAll();
+        opened = true;
+        // 20秒ごとに生存確認。前回の返事がなければ切れているとみなしてつなぎ直す
+        waitingReply = false;
         heartbeatTimer = setInterval(() => {
-          ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: String(ref++) }));
+          if (waitingReply) { sock.close(); return; }
+          waitingReply = true;
+          sock.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: String(ref++) }));
         }, 20000);
       };
 
-      ws.onmessage = e => {
+      sock.onmessage = e => {
         try {
           const msg = JSON.parse(e.data);
+          if (msg.topic === "phoenix") { waitingReply = false; return; }
           if (msg.event === "postgres_changes" || (msg.payload && msg.payload.data && msg.payload.data.type)) {
-            fetchAll();
+            const table = msg.payload?.data?.table || String(msg.topic || "").split(":").pop();
+            if (TABLE_PATHS[table]) onTableChanged(table); else fetchAll();
           }
         } catch {}
       };
 
-      ws.onclose = () => {
+      sock.onclose = () => {
         clearInterval(heartbeatTimer);
-        if (!disposed) reconnectTimer = setTimeout(connect, 3000);
+        if (!disposed) { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); }
       };
 
-      ws.onerror = () => ws.close();
+      sock.onerror = () => sock.close();
     };
 
     connect();
 
+    // 別のアプリから戻ったとき・電波が戻ったときに最新を読み直す（裏にいる間は通知が届かないため）
+    const refresh = () => { if (document.visibilityState === "visible") fetchAll(); };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+      Object.values(changeTimers).forEach(clearTimeout);
       clearInterval(heartbeatTimer);
       clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
   }, [me, fetchAll]);
+
+  // スワイプで移ったタブがタブ一覧の外に隠れていたら、見える位置まで動かす
+  const tabBarRef = useRef(null);
+  useEffect(() => {
+    const bar = tabBarRef.current, btn = bar?.querySelector("[aria-current]");
+    if (!btn) return;
+    const b = bar.getBoundingClientRect(), t = btn.getBoundingClientRect();
+    if (t.left < b.left || t.right > b.right) bar.scrollBy({ left: t.left - b.left - (b.width - t.width) / 2, behavior: "smooth" });
+  }, [tab, me]);
 
   const handleSelectUser = name => {
     setMe(name);
@@ -1397,7 +1950,7 @@ export default function App() {
     <SwipeHandler tab={tab} setTab={setTab}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "0 20px" }}>
         <div style={{ padding: "28px 0 0", display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v3</span></div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#111" }}>タスク水洋一 <span style={{fontSize:10, color:"#4caf50"}}>v4</span></div>
           <button onClick={handleLogout} style={{ background: "none", border: "1px solid #e0e0e0", borderRadius: 20, fontSize: 11, color: "#aaa", padding: "3px 10px", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontFamily: "inherit" }}>
             <div style={{ width: 16, height: 16, borderRadius: "50%", background: me === "はやて" ? "#a8c8f0" : "#f4a7b9", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 700, color: "#555" }}>{me[0]}</div>
             {me}
@@ -1412,19 +1965,20 @@ export default function App() {
             ["posts-trash","🗑️",postsTrash.length,"#f4a7b9"],
             ["money","お金",0,"#a8d5ba"],
             ["exp-trash","🗑️",expTrash.length,"#a8d5ba"],
+            ["stocks","ストック",stocks.filter(s => s.quantity <= s.min_quantity).length,"#c3b1e1"],
             ["requests","要望",0,"#f9d89c"],
           ];
           return (
             <div style={{ marginTop: 12, marginBottom: 20 }}>
-              <div data-noswipe style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
+              <div ref={tabBarRef} data-noswipe style={{ display: "flex", gap: 5, overflowX: "auto", paddingTop: 3, paddingBottom: 2 }}>
                 {TABS.map(([v, l, badge, color]) => {
                   const isActive = tab === v;
                   const isTrash = v.includes("trash");
                   return (
-                    <button key={v} onClick={() => setTab(v)} style={{
+                    <button key={v} aria-current={isActive ? "page" : undefined} onClick={() => setTab(v)} style={{
                       border: "none", cursor: "pointer", fontFamily: "inherit",
                       fontSize: isTrash ? 12 : 13,
-                      padding: isTrash ? "5px 8px" : "6px 14px",
+                      padding: isTrash ? "5px 6px" : "6px 11px",
                       borderRadius: 20,
                       background: isActive ? color : `${color}33`,
                       color: isActive ? "#fff" : "#666",
@@ -1432,10 +1986,10 @@ export default function App() {
                       flexShrink: 0,
                       position: "relative",
                       transition: "all 0.2s",
-                      marginRight: isTrash ? 8 : 0
+                      marginRight: isTrash ? 3 : 0
                     }}>
                       {l}
-                      {badge > 0 && <span style={{ position: "absolute", top: -2, right: -2, background: "#e05", color: "#fff", borderRadius: 10, fontSize: 8, padding: "1px 4px", fontWeight: 700 }}>{badge}</span>}
+                      {badge > 0 && <span style={{ position: "absolute", top: -2, right: -2, background: isTrash ? "#bbb" : "#e05", color: "#fff", borderRadius: 10, fontSize: 8, padding: "1px 4px", fontWeight: 700 }}>{badge}</span>}
                     </button>
                   );
                 })}
@@ -1447,17 +2001,22 @@ export default function App() {
         {loadError && (
           <div style={{ background: "#fff4f4", border: "1px solid #ffd6d6", borderRadius: 10, padding: "8px 12px", marginBottom: 16, fontSize: 12, color: "#c03", display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ flex: 1 }}>⚠️ データを読み込めませんでした。表示が古いか空になっている可能性があります。</span>
-            <button onClick={fetchAll} style={{ background: "none", border: "1px solid #f0b0b0", borderRadius: 8, fontSize: 11, color: "#c03", padding: "3px 10px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>再読み込み</button>
+            <button onClick={() => fetchAll()} style={{ background: "none", border: "1px solid #f0b0b0", borderRadius: 8, fontSize: 11, color: "#c03", padding: "3px 10px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>再読み込み</button>
           </div>
         )}
 
-        {tab === "tasks" && <TasksTab me={me} tasks={tasks} setTasks={setTasks} trash={trash} setTrash={setTrash} categories={categories} setCategories={setCategories} fetchAll={fetchAll} />}
-        {tab === "task-trash" && <TrashTab trash={trash} setTrash={setTrash} setTasks={setTasks} fetchAll={fetchAll} />}
-        {tab === "posts" && <PostsTab me={me} posts={posts} setPosts={setPosts} postsTrash={postsTrash} setPostsTrash={setPostsTrash} fetchAll={fetchAll} />}
-        {tab === "posts-trash" && <PostsTrashTab postsTrash={postsTrash} setPostsTrash={setPostsTrash} fetchAll={fetchAll} />}
-        {tab === "money" && <MoneyTab me={me} expenses={expenses} setExpenses={setExpenses} setExpTrash={setExpTrash} fetchAll={fetchAll} />}
-        {tab === "exp-trash" && <ExpTrashTab expTrash={expTrash} setExpTrash={setExpTrash} setExpenses={setExpenses} fetchAll={fetchAll} />}
-        {tab === "requests" && <RequestsTab requests={requests} setRequests={setRequests} fetchAll={fetchAll} />}
+        {!loaded && !loadError ? <div style={{ textAlign: "center", padding: "60px 0", color: "#ccc", fontSize: 13 }}>読み込み中…</div> : <>
+        <ErrorBoundary key={tab}>
+        {tab === "tasks" && <TasksTab me={me} tasks={tasks} setTasks={setTasks} setTrash={setTrash} seen={seen} markSeen={markSeen} categories={categories} setCategories={setCategories} fetchAll={() => fetchAll(["tasks"])} />}
+        {tab === "task-trash" && <TrashTab trash={trash} setTrash={setTrash} fetchAll={() => fetchAll(["tasks"])} />}
+        {tab === "posts" && <PostsTab me={me} posts={posts} setPosts={setPosts} setPostsTrash={setPostsTrash} seen={seen} markSeen={markSeen} fetchAll={() => fetchAll(["posts"])} />}
+        {tab === "posts-trash" && <PostsTrashTab postsTrash={postsTrash} setPostsTrash={setPostsTrash} fetchAll={() => fetchAll(["posts"])} />}
+        {tab === "money" && <MoneyTab me={me} expenses={expenses} setExpenses={setExpenses} setExpTrash={setExpTrash} fetchAll={() => fetchAll(["expenses"])} />}
+        {tab === "exp-trash" && <ExpTrashTab expTrash={expTrash} setExpTrash={setExpTrash} setExpenses={setExpenses} fetchAll={() => fetchAll(["expenses"])} />}
+        {tab === "stocks" && <StockTab me={me} stocks={stocks} setStocks={setStocks} ready={stocksReady} tasks={tasks} fetchStocks={() => fetchAll(["stocks"])} fetchTasks={() => fetchAll(["tasks"])} />}
+        {tab === "requests" && <RequestsTab requests={requests} setRequests={setRequests} fetchAll={() => fetchAll(["requests"])} />}
+        </ErrorBoundary>
+        </>}
 
         <div style={{ marginTop: 32, fontSize: 12, color: "#ccc", textAlign: "center", paddingBottom: 40 }}>
           ログイン中: {me} · リアルタイム自動更新
